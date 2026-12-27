@@ -1,0 +1,24 @@
+/// Commands from the test scripts in `probe/`. Wiblood listens to them only with `-debug 1`.
+namespace wiblood
+
+priv fn dump(m: Wm) needs { Mac, std.Unsafe } {
+    log(m, "phase ${m.phase} away ${is_away(m)} moving ${m.moving} focused ${m.desk.focused()} front ${front_pid()} scroll ${m.desk.strips[m.desk.active].scroll}")
+    for w in m.wins { log(m, "win ${w.id} pid ${w.pid} ${w.kind} shown ${w.shown} at ${w.at.x},${w.at.y} ${w.at.w}x${w.at.h} goal ${w.goal.x},${w.goal.y} ${w.goal.w}x${w.goal.h}") }
+    log(m, encode(m.desk, []))
+}
+
+/// `dump`, a place in `bindings()`, or `front:<pid>`.
+pub fn run_command(mut m: Wm, text: str) needs { Mac, std.Unsafe } {
+    if text == "dump" {
+        dump(m)
+        return
+    }
+    let w = text.split(":")
+    if w.len() == 2 && w[0] == "front" {
+        // To the rest of Wiblood this looks like a click in the Dock.
+        if m.app((std.num.parse_i64(w[1]) ?? 0).to_i32()) is .Some(i) { bring_front(m, m.apps[i].ax, m.apps[i].queue) }
+        return
+    }
+    let i = std.num.parse_u64(text) ?? 999
+    if i < m.bindings.len() { run_action(mut m, m.bindings[i].act) }
+}

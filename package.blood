@@ -1,0 +1,12 @@
+/// `wiblood`: a small scrolling window manager for macOS.
+Package {
+    name: "wiblood"
+    version: "0.1.0"
+    entry: "wiblood.main"
+    toolchain: "0.0.23"
+    caps: []
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "ApplicationServices", "QuartzCore", "Carbon", "ServiceManagement"], libs: ["SkyLight"], lib_dirs: ["vendor/lib"] }
+    }
+}

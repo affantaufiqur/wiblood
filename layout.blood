@@ -1,0 +1,550 @@
+/// The layout rules, with no macOS calls: columns, focus, scrolling, sizes and workspaces.
+///
+/// A workspace is one strip of columns, wider than the screen if it must be. The screen shows a part
+/// of it. All positions are in points from the top left corner of the display.
+namespace wiblood
+
+pub const WORKSPACES: u64 = 9
+/// Between windows, and between windows and the edges of the screen.
+pub const GAP: f64 = 4.0
+pub const NEW_WIDTH: f64 = 0.5
+pub const WIDTH_STEP: f64 = 0.05
+priv const WIDTH_MIN: f64 = 0.1
+priv const PRESETS: [f64; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0]
+/// Two widths closer than this are the same preset.
+priv const SAME: f64 = 0.005
+
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// One column. It always holds at least one window.
+@derive(Eq, Show)
+pub struct Col {
+    pub wins: Vec<u32>
+    pub focus: u64
+    /// The share of the screen's width.
+    pub width: f64
+    /// The focused window covers the screen, over the rest of its column.
+    pub full: bool
+    /// The column is as wide as the screen. `width` waits for the end of that.
+    pub wide: bool
+}
+
+@derive(Eq, Show)
+pub struct Strip {
+    pub cols: Vec<Col>
+    pub focus: u64
+    /// How far the screen is from the left end of the strip.
+    pub scroll: f64
+}
+
+/// A window that is not in a strip. `at` is where it goes when its workspace is shown.
+@derive(Copy)
+pub struct Float { pub id: u32, pub ws: u64, pub at: Rect }
+
+/// The smallest size a window accepted.
+@derive(Copy)
+pub struct Limit { pub id: u32, pub w: f64, pub h: f64 }
+
+/// How much of its column a window takes, compared with the others. Without one it is 1. For a window
+/// that is alone in its column it is the share of the height, and 1 is all of it.
+@derive(Copy)
+pub struct Weight { pub id: u32, pub v: f64 }
+
+pub struct Desk {
+    pub strips: Vec<Strip>
+    pub floats: Vec<Float>
+    pub limits: Vec<Limit>
+    pub weights: Vec<Weight>
+    pub active: u64
+    /// The focused floating window, if the focus is not in the strip.
+    pub float: Option<u32>
+}
+
+/// Where a window goes. `shown` is false for windows of other workspaces, whose place has no meaning.
+@derive(Copy)
+pub struct Place { pub id: u32, pub at: Rect, pub shown: bool, pub tiled: bool }
+
+@derive(Copy, Eq, Show)
+pub struct Spot { pub col: u64, pub row: u64 }
+
+fn take<T>(mut v: Vec<T>, i: u64) -> Option<T> { try { .Some(v.remove(i)?) } catch { _ => .None } }
+
+fn put_at<T>(mut v: Vec<T>, i: u64, move x: T) { try { v.insert(i, move x)? } catch { _ => {} } }
+
+// Columns
+
+priv fn Col.of(id: u32) -> Col { Col { wins: [id], focus: 0, width: NEW_WIDTH, full: false, wide: false } }
+
+pub fn Strip.new() -> Strip { Strip { cols: [], focus: 0, scroll: 0.0 } }
+
+pub fn Strip.find(s: Strip, id: u32) -> Option<Spot> {
+    for c in 0..s.cols.len() {
+        for r in 0..s.cols[c].wins.len() {
+            if s.cols[c].wins[r] == id { return .Some(Spot { col: c, row: r }) }
+        }
+    }
+    .None
+}
+
+pub fn Strip.focused(s: Strip) -> Option<u32> {
+    if s.focus >= s.cols.len() { return .None }
+    .Some(s.cols[s.focus].wins[s.cols[s.focus].focus])
+}
+
+pub fn Strip.count(s: Strip) -> u64 {
+    let n: u64 = 0
+    for c in s.cols { n += c.wins.len() }
+    n
+}
+
+pub fn Strip.focus_on(mut s: Strip, id: u32) -> bool {
+    let .Some(at) = s.find(id) else { return false }
+    s.focus = at.col
+    s.cols[at.col].focus = at.row
+    true
+}
+
+/// Adds a column to the right of the focused one, and focuses it.
+pub fn Strip.add(mut s: Strip, id: u32) {
+    let at = if s.cols.is_empty() { 0 } else { s.focus + 1 }
+    put_at(mut s.cols, at, Col.of(id))
+    s.focus = at
+}
+
+/// Removes a window. The focus goes to its neighbor: the window before it, or else the one after it.
+pub fn Strip.remove(mut s: Strip, id: u32) -> bool {
+    let .Some(at) = s.find(id) else { return false }
+    let _ = take(mut s.cols[at.col].wins, at.row)
+    let left = s.cols[at.col].wins.len()
+    if left == 0 {
+        let _ = take(mut s.cols, at.col)
+        if s.focus > 0 && s.focus >= at.col { s.focus -= 1 }
+    } else {
+        let f = s.cols[at.col].focus
+        if f > 0 && f >= at.row { s.cols[at.col].focus = f - 1 }
+        s.cols[at.col].full = false
+    }
+    true
+}
+
+/// Moves the focus one step. Returns false at the end of the strip or column.
+pub fn Strip.step(mut s: Strip, dir: Dir) -> bool {
+    if s.cols.is_empty() { return false }
+    let row = s.cols[s.focus].focus
+    match dir {
+        .Left => {
+            if s.focus == 0 { return false }
+            s.focus -= 1
+        }
+        .Right => {
+            if s.focus + 1 >= s.cols.len() { return false }
+            s.focus += 1
+        }
+        .Up => {
+            if row == 0 { return false }
+            s.cols[s.focus].focus = row - 1
+        }
+        .Down => {
+            if row + 1 >= s.cols[s.focus].wins.len() { return false }
+            s.cols[s.focus].focus = row + 1
+        }
+    }
+    true
+}
+
+/// Moves the focused window. Up and down reorder its column. Left and right take it out of a shared
+/// column into its own, or put a window that is alone into the column next to it.
+pub fn Strip.move_window(mut s: Strip, dir: Dir) -> bool {
+    if s.cols.is_empty() { return false }
+    let c = s.focus
+    let row = s.cols[c].focus
+    let n = s.cols[c].wins.len()
+    if dir is .Up | .Down {
+        if (dir is .Up && row == 0) || (dir is .Down && row + 1 >= n) { return false }
+        let to = if dir is .Up { row - 1 } else { row + 1 }
+        let a = s.cols[c].wins[row]
+        s.cols[c].wins[row] = s.cols[c].wins[to]
+        s.cols[c].wins[to] = a
+        s.cols[c].focus = to
+        return true
+    }
+    let id = s.cols[c].wins[row]
+    if n > 1 {
+        let width = s.width()
+        let _ = s.remove(id)
+        let at = if dir is .Left { c } else { c + 1 }
+        let col = Col.of(id)
+        col.width = width
+        put_at(mut s.cols, at, move col)
+        s.focus = at
+        return true
+    }
+    if (dir is .Left && c == 0) || (dir is .Right && c + 1 >= s.cols.len()) { return false }
+    let _ = take(mut s.cols, c)
+    let to = if dir is .Left { c - 1 } else { c }
+    s.cols[to].wins.push(id)
+    s.cols[to].focus = s.cols[to].wins.len() - 1
+    s.cols[to].full = false
+    s.focus = to
+    true
+}
+
+/// Swaps the focused column with the one next to it.
+pub fn Strip.move_column(mut s: Strip, dir: Dir) -> bool {
+    let c = s.focus
+    if s.cols.is_empty() || dir is .Up | .Down { return false }
+    if (dir is .Left && c == 0) || (dir is .Right && c + 1 >= s.cols.len()) { return false }
+    let to = if dir is .Left { c - 1 } else { c + 1 }
+    if take(mut s.cols, c) is .Some(col) { put_at(mut s.cols, to, move col) }
+    s.focus = to
+    true
+}
+
+/// The next larger or smaller preset. It wraps at both ends.
+pub fn next_preset(width: f64, up: bool) -> f64 {
+    if up {
+        for p in PRESETS { if p > width + SAME { return p } }
+        return PRESETS[0]
+    }
+    for i in 0..3 { if PRESETS[2 - i] < width - SAME { return PRESETS[2 - i] } }
+    PRESETS[2]
+}
+
+/// The width of the focused column.
+pub fn Strip.width(s: Strip) -> f64 { if s.cols.is_empty() { NEW_WIDTH } else { s.cols[s.focus].width } }
+
+pub fn Strip.set_width(mut s: Strip, width: f64) {
+    if s.cols.is_empty() { return }
+    s.cols[s.focus].width = std.f64.clamp(width, WIDTH_MIN, 1.0)
+    s.cols[s.focus].full = false
+    s.cols[s.focus].wide = false
+}
+
+/// Makes the focused column as wide as the screen, or gives it its own width again.
+pub fn Strip.toggle_wide(mut s: Strip) {
+    if s.cols.is_empty() { return }
+    s.cols[s.focus].wide = s.cols[s.focus].full || !s.cols[s.focus].wide
+    s.cols[s.focus].full = false
+}
+
+/// Widens the focused column over the free space next to the columns that are fully on screen.
+pub fn Strip.fill(mut s: Strip, area: Rect, limits: Vec<Limit>) {
+    if s.cols.is_empty() { return }
+    s.follow(area, limits)
+    let free = area.w
+    let left = 0.0f64
+    let first: Option<f64> = .None
+    for i in 0..s.cols.len() {
+        let w = s.col_width(i, area, limits)
+        if left >= s.scroll - 1.0 && left + w <= s.scroll + area.w + 1.0 {
+            if first.is_none() { first = .Some(left) }
+            if i != s.focus { free -= w + GAP }
+        }
+        left += w + GAP
+    }
+    s.set_width((free + GAP) / (area.w + GAP))
+    if first is .Some(x) { s.scroll = x }
+}
+
+/// Gives every column the usual width.
+pub fn Strip.balance(mut s: Strip) {
+    for c in mut s.cols {
+        c.width = NEW_WIDTH
+        c.full = false
+        c.wide = false
+    }
+}
+
+pub fn Strip.toggle_full(mut s: Strip) {
+    if !s.cols.is_empty() { s.cols[s.focus].full = !s.cols[s.focus].full }
+}
+
+// Places
+
+priv fn limit_of(limits: Vec<Limit>, id: u32) -> Limit {
+    for l in limits { if l.id == id { return l } }
+    Limit { id, w: 0.0, h: 0.0 }
+}
+
+priv fn weight_of(weights: Vec<Weight>, id: u32) -> f64 {
+    for w in weights { if w.id == id { return w.v } }
+    1.0
+}
+
+/// The width of a column in points. A lone window fills the screen.
+priv fn Strip.col_width(s: Strip, i: u64, area: Rect, limits: Vec<Limit>) -> f64 {
+    if s.cols[i].full || s.cols[i].wide || s.count() == 1 { return area.w }
+    let w = std.f64.round((area.w + GAP) * s.cols[i].width - GAP)
+    for id in s.cols[i].wins { w = std.f64.max(w, limit_of(limits, id).w) }
+    w
+}
+
+/// Scrolls as little as possible, so that the focused column is on screen. Never past either end.
+pub fn Strip.follow(mut s: Strip, area: Rect, limits: Vec<Limit>) {
+    let total = 0.0f64
+    let left = 0.0f64
+    let width = 0.0f64
+    for i in 0..s.cols.len() {
+        let w = s.col_width(i, area, limits)
+        if i == s.focus {
+            left = total
+            width = w
+        }
+        total += w + GAP
+    }
+    if left + width > s.scroll + area.w { s.scroll = left + width - area.w }
+    if left < s.scroll { s.scroll = left }
+    s.scroll = std.f64.max(0.0, std.f64.min(s.scroll, total - GAP - area.w))
+}
+
+/// Shares `space` between the windows of a column by weight. A window that needs more than its share
+/// gets it, and the others share the rest. A window alone can be shorter than the column.
+pub fn heights(space: f64, mins: Vec<f64>, weights: Vec<f64>) -> Vec<f64> {
+    let n = mins.len()
+    if n == 1 { return [std.f64.min(space, std.f64.max(mins[0], std.f64.floor(space * std.f64.min(1.0, weights[0]))))] }
+    let out: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let left = space - GAP * (n.to_f64() - 1.0)
+    let sum = 0.0f64
+    for w in weights { sum += w }
+    let open = n
+    // Each pass fixes one window that needs more, or ends.
+    for _ in 0..n {
+        let i = mins.len()
+        for k in 0..n { if out[k] == 0.0 && mins[k] > left * weights[k] / sum { i = k } }
+        if i == n || open == 1 { break }
+        out[i] = mins[i]
+        left -= mins[i]
+        sum -= weights[i]
+        open -= 1
+    }
+    for i in 0..n { if out[i] == 0.0 { out[i] = std.f64.max(1.0, std.f64.floor(left * weights[i] / sum)) } }
+    out
+}
+
+/// Every window's place. Those off the screen are included, at their place in the strip.
+priv fn Strip.places(s: Strip, area: Rect, limits: Vec<Limit>, weights: Vec<Weight>, mut out: Vec<Place>) {
+    let x = area.x - s.scroll
+    for i in 0..s.cols.len() {
+        let w = s.col_width(i, area, limits)
+        let c = s.cols[i]
+        if c.full {
+            // The rest of the column waits behind the full window.
+            for id in c.wins { out.push(Place { id, at: Rect { x, y: area.y, w, h: area.h }, shown: id == c.wins[c.focus], tiled: true }) }
+        } else {
+            let mins = c.wins.map { id => limit_of(limits, id).h }
+            let hs = heights(area.h, mins, c.wins.map { id => weight_of(weights, id) })
+            let y = area.y
+            for r in 0..c.wins.len() {
+                out.push(Place { id: c.wins[r], at: Rect { x, y, w, h: hs[r] }, shown: true, tiled: true })
+                y += hs[r] + GAP
+            }
+        }
+        x += w + GAP
+    }
+}
+
+// Workspaces
+
+pub fn Desk.new() -> Desk {
+    Desk { strips: Vec.from_fn(WORKSPACES) { _ => Strip.new() }, floats: [], limits: [], weights: [], active: 0, float: .None }
+}
+
+/// The workspace of a window.
+pub fn Desk.where_is(d: Desk, id: u32) -> Option<u64> {
+    for i in 0..WORKSPACES { if d.strips[i].find(id).is_some() { return .Some(i) } }
+    for f in d.floats { if f.id == id { return .Some(f.ws) } }
+    .None
+}
+
+pub fn Desk.is_float(d: Desk, id: u32) -> bool {
+    for f in d.floats { if f.id == id { return true } }
+    false
+}
+
+pub fn Desk.focused(d: Desk) -> Option<u32> {
+    if d.float is .Some(id) { .Some(id) } else { d.strips[d.active].focused() }
+}
+
+/// Adds a window to a workspace. In the workspace on screen it gets the focus.
+pub fn Desk.add(mut d: Desk, id: u32, ws: u64) {
+    d.strips[ws].add(id)
+    if ws == d.active { d.float = .None }
+}
+
+pub fn Desk.add_float(mut d: Desk, id: u32, ws: u64, at: Rect) {
+    d.floats.push(Float { id, ws, at })
+    if ws == d.active { d.float = .Some(id) }
+}
+
+pub fn Desk.remove(mut d: Desk, id: u32) {
+    for i in 0..WORKSPACES { let _ = d.strips[i].remove(id) }
+    d.floats.retain { f => f.id != id }
+    d.limits.retain { l => l.id != id }
+    d.weights.retain { w => w.id != id }
+    if d.float == .Some(id) { d.float = .None }
+}
+
+/// Gives a window's place to another window, for example when an app shows another tab.
+pub fn Desk.replace(mut d: Desk, old: u32, id: u32) {
+    for i in 0..WORKSPACES {
+        if d.strips[i].find(old) is .Some(at) { d.strips[i].cols[at.col].wins[at.row] = id }
+    }
+    for f in mut d.floats { if f.id == old { f.id = id } }
+    d.limits.retain { l => l.id != old }
+    for w in mut d.weights { if w.id == old { w.id = id } }
+    if d.float == .Some(old) { d.float = .Some(id) }
+}
+
+/// Focuses a window, and shows its workspace. Returns false if the window is not here.
+pub fn Desk.focus_on(mut d: Desk, id: u32) -> bool {
+    let .Some(ws) = d.where_is(id) else { return false }
+    d.active = ws
+    if d.strips[ws].focus_on(id) {
+        d.float = .None
+    } else {
+        d.float = .Some(id)
+    }
+    true
+}
+
+pub fn Desk.show(mut d: Desk, ws: u64) {
+    if ws != d.active && ws < WORKSPACES {
+        d.active = ws
+        d.float = .None
+        // A workspace that holds only floating windows gives the focus to the last one.
+        if d.strips[ws].cols.is_empty() {
+            for f in d.floats { if f.ws == ws { d.float = .Some(f.id) } }
+        }
+    }
+}
+
+/// Moves the focused window to another workspace. This workspace stays on screen.
+pub fn Desk.send(mut d: Desk, ws: u64) -> bool {
+    if ws == d.active || ws >= WORKSPACES { return false }
+    let .Some(id) = d.focused() else { return false }
+    if d.float.is_some() {
+        for f in mut d.floats { if f.id == id { f.ws = ws } }
+        d.float = .None
+        return true
+    }
+    let .Some(at) = d.strips[d.active].find(id) else { return false }
+    let width = d.strips[d.active].cols[at.col].width
+    let _ = d.strips[d.active].remove(id)
+    d.strips[ws].add(id)
+    d.strips[ws].set_width(width)
+    true
+}
+
+/// Remembers that a window did not get smaller than this. Returns false if that is not news.
+pub fn Desk.limit(mut d: Desk, id: u32, w: f64, h: f64) -> bool {
+    for l in mut d.limits {
+        if l.id == id {
+            if w <= l.w && h <= l.h { return false }
+            l.w = std.f64.max(w, l.w)
+            l.h = std.f64.max(h, l.h)
+            return true
+        }
+    }
+    d.limits.push(Limit { id, w, h })
+    true
+}
+
+/// Forgets the limits of the focused column, so that a new width asks its windows again.
+pub fn Desk.forget_limits(mut d: Desk) {
+    let s = d.strips[d.active]
+    if s.cols.is_empty() { return }
+    let ids = s.cols[s.focus].wins.clone()
+    d.limits.retain { l => !ids.contains(l.id) }
+}
+
+/// Makes the focused window taller or shorter in its column, by a share of the column's height.
+pub fn Desk.stretch(mut d: Desk, by: f64) -> bool {
+    d.forget_limits()
+    let s = d.strips[d.active]
+    if s.cols.is_empty() || s.cols[s.focus].full { return false }
+    let ids = s.cols[s.focus].wins.clone()
+    let id = ids[s.cols[s.focus].focus]
+    if ids.len() == 1 {
+        let old = std.f64.min(1.0, weight_of(d.weights, id))
+        let v = std.f64.clamp(old + by, 0.1, 1.0)
+        d.weights.retain { w => w.id != id }
+        d.weights.push(Weight { id, v })
+        return v != old
+    }
+    let others = 0.0f64
+    for o in ids { if o != id { others += weight_of(d.weights, o) } }
+    let mine = weight_of(d.weights, id)
+    let share = std.f64.clamp(mine / (mine + others) + by, 0.1, 0.9)
+    d.weights.retain { w => w.id != id }
+    d.weights.push(Weight { id, v: others * share / (1.0 - share) })
+    true
+}
+
+/// Gives the windows of the focused column the same height again, and a window alone all of it.
+pub fn Desk.level(mut d: Desk) {
+    let s = d.strips[d.active]
+    if s.cols.is_empty() { return }
+    let ids = s.cols[s.focus].wins.clone()
+    d.weights.retain { w => !ids.contains(w.id) }
+}
+
+/// Gives every column of this workspace the usual width, and every window an equal height.
+pub fn Desk.balance(mut d: Desk) {
+    d.strips[d.active].balance()
+    for c in d.strips[d.active].cols {
+        let ids = c.wins.clone()
+        d.weights.retain { w => !ids.contains(w.id) }
+        d.limits.retain { l => !ids.contains(l.id) }
+    }
+}
+
+/// Where every window goes. `area` is the screen without the menu bar, the Dock and the edge gaps.
+pub fn Desk.places(mut d: Desk, area: Rect) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let limits = d.limits.clone()
+    d.strips[d.active].follow(area, limits)
+    for i in 0..WORKSPACES {
+        if i == d.active {
+            d.strips[i].places(area, limits, d.weights, mut out)
+        } else {
+            for c in d.strips[i].cols {
+                for id in c.wins { out.push(Place { id, at: area, shown: false, tiled: true }) }
+            }
+        }
+    }
+    for f in d.floats { out.push(Place { id: f.id, at: f.at, shown: f.ws == d.active, tiled: false }) }
+    out
+}
+
+// The edge of the screen
+
+/// macOS pushes a window back if it is fully off screen, but lets one point stay.
+priv const SLIVER: f64 = 1.0
+
+/// Whether no part of the window is on the screen.
+pub fn is_out(r: Rect, screen: Rect) -> bool { r.x + r.w <= screen.x + SLIVER || r.x >= screen.x + screen.w - SLIVER }
+
+/// The place that macOS accepts for a window that has scrolled off the screen.
+pub fn at_edge(r: Rect, screen: Rect) -> Rect {
+    let x = std.f64.max(screen.x + SLIVER - r.w, std.f64.min(r.x, screen.x + screen.w - SLIVER))
+    Rect { x, ..r }
+}
+
+/// The hiding place: the bottom corner, where one point of the window is hard to see.
+pub fn tucked(r: Rect, screen: Rect) -> Rect {
+    let right = r.x + r.w > screen.x + SLIVER
+    let x = if right { screen.x + screen.w - SLIVER } else { screen.x + SLIVER - r.w }
+    Rect { x, y: screen.y + screen.h - SLIVER, ..r }
+}
+
+/// Fast at first, then slow. `t` goes from 0 to 1.
+pub fn ease(t: f64) -> f64 {
+    let left = 1.0 - std.f64.clamp(t, 0.0, 1.0)
+    1.0 - left * left * left
+}

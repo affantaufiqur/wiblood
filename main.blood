@@ -1,0 +1,413 @@
+/// Starts Wiblood, and holds the functions macOS calls back.
+namespace wiblood
+
+priv extern service Callbacks {
+    @c_symbol("wiblood_access") fn access() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_app") fn app() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_gone") fn gone() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_space") fn space() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_screen") fn screen() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_tick") fn tick() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_check") fn check() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_begin") fn begin() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_save") fn save() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_again") fn again() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_pick") fn pick() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_menu") fn menu() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_quit") fn quit() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_command") fn command() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_seen") fn seen() -> std.ffi.CFn<fn(Obj, Obj, Obj, Ref) -> ()>
+    @c_symbol("wiblood_work") fn work() -> std.ffi.CFn<fn(JobRef) -> ()>
+    @c_symbol("wiblood_back") fn back() -> std.ffi.CFn<fn(JobRef) -> ()>
+    @c_symbol("wiblood_signal") fn signal() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("wiblood_key") fn key() -> std.ffi.CFn<fn(u64, u64, Ref) -> i32>
+}
+
+/// Opens the state. If it is open already, because macOS called back from inside another callback,
+/// `f` does not run and the answer is false.
+priv fn with_wm(at: Ref, f: (mut Wm) -> () from { f }) -> bool needs { Mac, std.Unsafe } {
+    let pool = Runtime.pool_push()
+    let done = std.hot.try_with_box_mut<Wm, ()>(at.raw, f).is_some()
+    Runtime.pool_pop(pool)
+    done
+}
+
+priv fn wm_of(o: Obj) -> Ref needs { Mac, std.Unsafe } {
+    let r = Ref { raw: 0 }
+    let _ = Runtime.ivar_get(o, c"wm", mut r)
+    r
+}
+
+/// The app that a workspace notification is about.
+priv fn app_in(note: Option<Obj>) -> Option<Obj> needs { Mac, std.Unsafe } {
+    let .Some(n) = note else { return .None }
+    let .Some(info) = Foundation.note_info(n) else { return .None }
+    Foundation.get(info, ns("NSWorkspaceApplicationKey"))
+}
+
+@c_fn("wiblood_access")
+pub fn wiblood_access(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe, Callbacks } { let _ = with_wm(wm_of(this)) { mut m => sync(mut m) } }
+}
+
+/// An app started, came to the front, or was hidden or shown.
+@c_fn("wiblood_app")
+pub fn wiblood_app(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Callbacks } {
+        let _ = with_wm(wm_of(this)) { mut m =>
+            if app_in(note) is .Some(a) {
+                if is_rival(a) { sync(mut m) } else if m.phase is .Running | .Starting {
+                    add_app(mut m, a)
+                    focus_news(mut m, AppKit.pid(a))
+                }
+            }
+        }
+    }
+}
+
+@c_fn("wiblood_gone")
+pub fn wiblood_gone(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Callbacks } {
+        let _ = with_wm(wm_of(this)) { mut m =>
+            if app_in(note) is .Some(a) {
+                remove_app(mut m, AppKit.pid(a))
+                // Another window manager puts its windows back when it quits. Let it finish.
+                if m.phase is .Blocked { later(m, c"access:", 1.5) }
+            }
+        }
+    }
+}
+
+/// Another Space came on screen, or the screen was unlocked.
+@c_fn("wiblood_space")
+pub fn wiblood_space(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => space_changed(mut m) } }
+}
+
+@c_fn("wiblood_screen")
+pub fn wiblood_screen(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe } {
+        let _ = with_wm(wm_of(this)) { mut m =>
+            read_screen(mut m)
+            arrange(mut m, false)
+        }
+    }
+}
+
+@c_fn("wiblood_tick")
+pub fn wiblood_tick(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => tick(mut m) } } }
+
+@c_fn("wiblood_check")
+pub fn wiblood_check(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => run_checks(mut m) } } }
+
+@c_fn("wiblood_begin")
+pub fn wiblood_begin(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => try_begin(mut m) } } }
+
+@c_fn("wiblood_save")
+pub fn wiblood_save(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => save_layout(m) } } }
+
+/// Repeats a shortcut while its key is down.
+@c_fn("wiblood_again")
+pub fn wiblood_again(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => repeat_key(mut m) } } }
+
+@c_fn("wiblood_pick")
+pub fn wiblood_pick(this: Obj, cmd: Obj, item: Option<Obj>) {
+    provide { Mac, std.Unsafe } {
+        let quit = false
+        if item is .Some(it) { let _ = with_wm(wm_of(this)) { mut m => quit = pick(mut m, AppKit.tag(it)) } }
+        if quit { AppKit.terminate(AppKit.shared_app(AppKit.app_class()), .None) }
+    }
+}
+
+@c_fn("wiblood_menu")
+pub fn wiblood_menu(this: Obj, cmd: Obj, menu: Option<Obj>) {
+    provide { Mac, std.Unsafe } { if menu is .Some(it) { let _ = with_wm(wm_of(this)) { mut m => build_menu(m, it) } } }
+}
+
+@c_fn("wiblood_quit")
+pub fn wiblood_quit(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe } {
+        let _ = with_wm(wm_of(this)) { mut m =>
+            stop(mut m, .Locked)
+            end_guard(mut m)
+        }
+    }
+}
+
+/// Commands from the test script. Only with `-debug 1`.
+@c_fn("wiblood_command")
+pub fn wiblood_command(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe } {
+        if note is .Some(n) && Foundation.note_object(n) is .Some(o) {
+            let _ = with_wm(wm_of(this)) { mut m => run_command(mut m, text_of(o)) }
+        }
+    }
+}
+
+@c_fn("wiblood_seen")
+pub fn wiblood_seen(watch: Obj, element: Obj, name: Obj, at: Ref) {
+    provide { Mac, std.Unsafe } { let _ = with_wm(at) { mut m => window_event(mut m, element, name) } }
+}
+
+/// Runs on an app's queue, not on the main thread.
+@c_fn("wiblood_work")
+pub fn wiblood_work(job: JobRef) {
+    provide { Mac, std.Unsafe } {
+        pooled() { work(job) }
+        let j = job.read()
+        System.queue_run(main_queue(), job, j.back)
+    }
+}
+
+@c_fn("wiblood_back")
+pub fn wiblood_back(job: JobRef) {
+    provide { Mac, std.Unsafe } {
+        let j = job.read()
+        // Not while another callback has the state open: try again after it.
+        let done = with_wm(j.wm) { mut m => job_done(mut m, job) }
+        if !done { System.queue_run(main_queue(), job, j.back) }
+    }
+}
+
+/// SIGTERM, for example from `pkill`: quit as from the menu.
+@c_fn("wiblood_signal")
+pub fn wiblood_signal(nothing: u64) { provide { Mac, std.Unsafe } { AppKit.terminate(AppKit.shared_app(AppKit.app_class()), .None) } }
+
+@c_fn("wiblood_key")
+pub fn wiblood_key(next: u64, event: u64, at: Ref) -> i32 {
+    provide { Mac, std.Unsafe } { let _ = with_wm(at) { mut m => key_event(mut m, event) } }
+    0
+}
+
+// Shortcuts
+
+priv const KEY_PRESSED: u32 = 5
+priv const KEY_CODE: u32 = 0x77626c64
+
+priv fn keys_on(mut m: Wm) needs { Mac, std.Unsafe } {
+    if !m.keys.is_empty() { return }
+    for i in 0..m.bindings.len() {
+        let b = m.bindings[i]
+        let key: u64 = 0
+        let e = System.key_add(b.key, b.mods, HotKey { owner: KEY_CODE, id: i.to_u32() }, System.key_target(), 0, mut key)
+        if e == 0 { m.keys.push(key) } else { log(m, "shortcut ${i} is taken, error ${e}") }
+    }
+}
+
+priv fn keys_off(mut m: Wm) needs { Mac, std.Unsafe } {
+    for k in m.keys { let _ = System.key_remove(k) }
+    m.keys.clear()
+    m.held = .None
+}
+
+priv fn key_event(mut m: Wm, event: u64) needs { Mac, std.Unsafe } {
+    let k = HotKey { owner: 0, id: 0 }
+    // `----`, the main parameter, and `hkid`, its kind.
+    if System.event_get(event, 0x2d2d2d2d, 0x686b6964, 0, 8, 0, mut k) != 0 || k.owner != KEY_CODE { return }
+    let i = k.id.to_u64()
+    if i >= m.bindings.len() { return }
+    if System.event_kind(event) != KEY_PRESSED {
+        m.held = .None
+        return
+    }
+    let b = m.bindings[i]
+    m.held = if b.repeats { .Some(Held { binding: i, since: System.now(CLOCK) }) } else { .None }
+    run_action(mut m, b.act)
+    if b.repeats { later(m, c"again:", 0.35) }
+}
+
+priv fn repeat_key(mut m: Wm) needs { Mac, std.Unsafe } {
+    let .Some(h) = m.held else { return }
+    let b = m.bindings[h.binding]
+    if !System.key_down(0, b.key.to_u16()) {
+        m.held = .None
+        return
+    }
+    run_action(mut m, b.act)
+    later(m, c"again:", 0.09)
+}
+
+// Start and stop
+
+/// Window managers that must not run at the same time.
+priv const RIVALS: [str; 3] = ["com.barut.OmniWM", "bobko.aerospace", "com.amethyst.Amethyst"]
+
+priv fn is_rival(app: Obj) -> bool needs { Mac, std.Unsafe } {
+    let .Some(id) = AppKit.app_bundle(app) else { return false }
+    for r in RIVALS { if Foundation.string_eq(id, ns(r)) { return true } }
+    false
+}
+
+priv fn rival_runs() -> bool needs { Mac, std.Unsafe } {
+    let apps = AppKit.running_apps(AppKit.workspace(AppKit.workspace_class()))
+    for i in 0..Foundation.count(apps) { if is_rival(Foundation.at(apps, i)) { return true } }
+    false
+}
+
+/// Saves the layout, brings all windows back and lets go of them.
+priv fn stop(mut m: Wm, next: Phase) needs { Mac, std.Unsafe } {
+    if m.phase is .Running | .Starting {
+        save_layout(m)
+        keys_off(mut m)
+        if m.link is .Some(l) { AppKit.link_pause(l, true) }
+        restore(mut m)
+        forget_all(mut m)
+    }
+    m.phase = next
+    hide_border(mut m)
+    show_status(m)
+}
+
+/// Starts or stops, depending on the permission and on other window managers.
+priv fn sync(mut m: Wm) needs { Mac, std.Unsafe } {
+    let runs = m.phase is .Running | .Starting
+    if !System.trusted() {
+        log(m, "no permission")
+        if !(m.phase is .Locked) { stop(mut m, .Locked) }
+        later(m, c"access:", 2.0)
+        return
+    }
+    if rival_runs() {
+        if !(m.phase is .Blocked) { stop(mut m, .Blocked) }
+        return
+    }
+    if runs { return }
+    let conn = System.sky()
+    let space = System.sky_space(conn)
+    if System.sky_space_kind(conn, space) != 0 {
+        // A full-screen app is in front. Wait for an ordinary Space.
+        later(m, c"access:", 2.0)
+        return
+    }
+    m.space = space
+    read_screen(mut m)
+    start_guard(mut m)
+    keys_on(mut m)
+    begin(mut m)
+    show_status(m)
+}
+
+priv fn space_changed(mut m: Wm) needs { Mac, std.Unsafe } {
+    if !(m.phase is .Running) { return }
+    if is_away(m) {
+        hide_border(mut m)
+        return
+    }
+    for i in 0..m.apps.len() {
+        m.apps[i].scan = true
+        pump(mut m, i)
+    }
+    draw_border(mut m)
+}
+
+/// Reads the size of the main display, and makes the clock that runs with it.
+priv fn read_screen(mut m: Wm) needs { Mac, std.Unsafe } {
+    let all = AppKit.screens(AppKit.screen_class())
+    if Foundation.count(all) == 0 { return }
+    let s = Foundation.at(all, 0)
+    m.screen = AppKit.frame(s)
+    let v = flip(AppKit.visible_frame(s), m.screen.h)
+    m.area = Rect { x: v.x + GAP, y: v.y + GAP, w: v.w - GAP * 2.0, h: v.h - GAP * 2.0 }
+    if m.link is .Some(old) {
+        AppKit.link_end(old)
+        Foundation.release(old)
+    }
+    let link = Foundation.retain(AppKit.display_link(s, m.controller, Runtime.sel(c"tick:")))
+    let fps = AppKit.max_rate(s).to_f32()
+    log(m, "display ${fps} Hz")
+    // Without this macOS may give only half of the frames.
+    if fps >= 60.0 { AppKit.link_rate(link, Rate { low: 60.0, high: fps, best: fps }) }
+    AppKit.link_pause(link, true)
+    AppKit.link_add(link, AppKit.main_run_loop(AppKit.run_loop_class()), common_modes())
+    m.link = .Some(link)
+}
+
+priv fn controller_class() -> Obj needs { Mac, std.Unsafe, Callbacks } {
+    let cls = Runtime.class_new(Foundation.object_class(), c"WibloodController", 0)
+    let _ = Runtime.class_ivar(cls, c"wm", 8, 3, c"^v")
+    method(cls, c"access:", Callbacks.access())
+    method(cls, c"app:", Callbacks.app())
+    method(cls, c"gone:", Callbacks.gone())
+    method(cls, c"space:", Callbacks.space())
+    method(cls, c"screen:", Callbacks.screen())
+    method(cls, c"tick:", Callbacks.tick())
+    method(cls, c"check:", Callbacks.check())
+    method(cls, c"begin:", Callbacks.begin())
+    method(cls, c"save:", Callbacks.save())
+    method(cls, c"again:", Callbacks.again())
+    method(cls, c"pick:", Callbacks.pick())
+    method(cls, c"command:", Callbacks.command())
+    method(cls, c"menuNeedsUpdate:", Callbacks.menu())
+    method(cls, c"applicationWillTerminate:", Callbacks.quit())
+    Runtime.class_register(cls)
+    cls
+}
+
+priv fn method(cls: Obj, name: std.ffi.CStr, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>) needs { Mac, std.Unsafe } {
+    let _ = Runtime.class_method(cls, Runtime.sel(name), imp, c"v@:@")
+}
+
+priv fn new_state() -> Ref needs { Mac, std.Unsafe, Callbacks } {
+    let zero = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let controller = Foundation.new(controller_class())
+    let at = Ref { raw: std.hot.box_new<Wm>(Wm {
+        self_: Ref { raw: 0 }, phase: .Locked, desk: Desk.new(), apps: [], wins: [], checks: [], owners: [], started: 0
+        screen: zero, area: zero, space: 0, moving: false, since: 0, frames: 0, last_frame: 0, worst_wait: 0, link: .None, want: .None, want_until: 0, want_again: false
+        controller, status: .None, border: .None, border_at: zero, border_on: option("noBorder") == 0
+        bindings: bindings(), keys: [], held: .None, guard: 0
+        debug: option("debug") == 1, only_test: option("testonly") == 1
+        seen: Callbacks.seen(), work: Callbacks.work(), back: Callbacks.back()
+    }) }
+    let _ = Runtime.ivar_set(controller, c"wm", at)
+    let _ = with_wm(at) { mut m => m.self_ = at }
+    at
+}
+
+priv fn start(mut m: Wm, app: Obj) needs { Mac, std.Unsafe, Callbacks } {
+    let c = m.controller
+    AppKit.set_delegate(app, c)
+    let status = Foundation.retain(AppKit.status_item(AppKit.status_bar(AppKit.status_bar_class()), -1.0))
+    m.status = .Some(status)
+    let menu = Foundation.new(AppKit.menu_class())
+    AppKit.set_delegate(menu, c)
+    AppKit.set_menu(status, menu)
+    Foundation.release(menu)
+    show_status(m)
+
+    let work = AppKit.workspace_center(AppKit.workspace(AppKit.workspace_class()))
+    for name in ["DidActivateApplication", "DidLaunchApplication", "DidHideApplication", "DidUnhideApplication"] {
+        Foundation.observe(work, c, Runtime.sel(c"app:"), ns("NSWorkspace${name}Notification"), .None)
+    }
+    Foundation.observe(work, c, Runtime.sel(c"gone:"), ns("NSWorkspaceDidTerminateApplicationNotification"), .None)
+    Foundation.observe(work, c, Runtime.sel(c"space:"), ns("NSWorkspaceActiveSpaceDidChangeNotification"), .None)
+    Foundation.observe(Foundation.default_center(Foundation.center_class()), c, Runtime.sel(c"screen:"), ns("NSApplicationDidChangeScreenParametersNotification"), .None)
+    let all = Foundation.default_center(Foundation.distributed_class())
+    // macOS posts this when the user changes any app's Accessibility permission.
+    Foundation.observe(all, c, Runtime.sel(c"access:"), ns("com.apple.accessibility.api"), .None)
+    Foundation.observe(all, c, Runtime.sel(c"space:"), ns("com.apple.screenIsUnlocked"), .None)
+    if m.debug { Foundation.observe(all, c, Runtime.sel(c"command:"), ns("dev.wiblood.command"), .None) }
+
+    // `keyb`: pressed and released.
+    let _ = System.key_handler(System.key_target(), Callbacks.key(), 2, [0x6b657962, 5, 0x6b657962, 6], m.self_, 0)
+    let _ = System.signal(15, 1)
+    let term = System.source_new(System.signal_source_at(), 15, 0, main_queue())
+    System.source_handler(term, Callbacks.signal())
+    System.source_start(term)
+
+    // An app that hangs must not hold its queue for the usual six seconds.
+    let _ = System.ax_timeout(System.ax_all(), 1.0)
+    let options = fresh(Foundation.dict_class())
+    Foundation.put(options, Foundation.number_bool(Foundation.number_class(), true), ns("AXTrustedCheckOptionPrompt"))
+    let _ = System.trusted_ask(options)
+    sync(mut m)
+}
+
+pub fn main() {
+    provide { Mac, std.Unsafe, Callbacks } {
+        let app = AppKit.shared_app(AppKit.app_class())
+        // An accessory app has no Dock icon.
+        let _ = AppKit.set_policy(app, 1)
+        let _ = with_wm(new_state()) { mut m => start(mut m, app) }
+        AppKit.run(app)
+    }
+}

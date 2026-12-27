@@ -1,0 +1,53 @@
+namespace wiblood
+
+priv const SOME: Rect = Rect { x: 4.0, y: 42.0, w: 1702.0, h: 1066.0 }
+
+test "no shortcut is there twice, and Control-Tab is free" {
+    let all = bindings()
+    assert all.len() == 39
+    for i in 0..all.len() {
+        assert all[i].key != 48 && (all[i].mods & 0x800) != 0
+        for j in 0..i { assert all[i].key != all[j].key || all[i].mods != all[j].mods }
+    }
+}
+
+test "width shortcuts" {
+    let d = Desk.new()
+    assert !d.act(.Full, SOME)
+    d.add(1, 0)
+    d.add(2, 0)
+    assert d.act(.Widen(WIDTH_STEP), SOME) && d.strips[0].width() > 0.54 && d.strips[0].width() < 0.56
+    assert d.act(.Preset(true), SOME) && d.strips[0].width() > 0.66
+    assert d.act(.Full, SOME) && d.act(.Preset(true), SOME) && !d.strips[0].cols[1].full
+}
+
+test "an arrow leaves a floating window" {
+    let d = Desk.new()
+    d.add(1, 0)
+    d.add_float(2, 0, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 })
+    assert !d.act(.Preset(true), SOME) && d.focused() == .Some(2)
+    assert d.act(.Focus(.Left), SOME) && d.focused() == .Some(1)
+}
+
+test "a saved layout comes back" {
+    let d = Desk.new()
+    for i in 0..4 { d.add(i.to_u32() + 1, 0) }
+    let _ = d.strips[0].move_window(.Left)
+    d.strips[0].set_width(0.66)
+    assert d.act(.Stretch(0.05), SOME) && d.act(.Wide, SOME)
+    d.show(4)
+    d.add(9, 4)
+    d.add_float(8, 2, Rect { x: -5.0, y: 50.0, w: 300.0, h: 200.0 })
+    let owners: Vec<Owner> = [Owner { id: 1, pid: 11 }, Owner { id: 2, pid: 12 }, Owner { id: 3, pid: 13 }, Owner { id: 4, pid: 14 }, Owner { id: 9, pid: 19 }, Owner { id: 8, pid: 18 }]
+    let text = encode(d, owners)
+    let b = decode(text)
+    assert encode(b.desk, b.owners) == text
+    assert b.desk.active == 4 && b.desk.where_is(8) == .Some(2) && b.owners.len() == 6
+    assert b.desk.strips[0].focused() == .Some(4) && b.desk.strips[0].width() == 0.66
+}
+
+test "bad text gives an empty layout" {
+    let b = decode("active 77\ncol 0 x y\ncol 1 5000 0 9 5:0 a:b\nfocus 3 8\nfloat\n\n")
+    assert b.owners.is_empty() && b.desk.active == 0 && b.desk.focused() is .None
+    assert decode("").owners.is_empty()
+}

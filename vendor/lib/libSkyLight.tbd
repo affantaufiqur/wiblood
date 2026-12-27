@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight'
+exports:
+  - targets:     [ arm64-macos, arm64e-macos ]
+    symbols:     [ _SLSMainConnectionID, _SLSGetActiveSpace, _SLSSpaceGetType ]
+...

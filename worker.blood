@@ -1,0 +1,197 @@
+/// The slow part: questions and orders to other apps, through Accessibility.
+///
+/// Every call here waits for the other app, so none of it runs on the main thread. Each app has its
+/// own queue, and a slow app delays only its own windows. A job goes to the queue, and comes back to
+/// the main thread when it is done. The queue and the main thread never touch a job at the same time.
+namespace wiblood
+
+pub const MAX_WINDOWS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Task {
+    /// Lists the windows and watches them.
+    Scan
+    /// Moves and resizes windows.
+    Frames
+    /// Brings `moves[0]`, if there is one, and its app to the front.
+    Focus
+}
+
+/// One window to move. A flag that is false leaves that part as it is.
+@derive(Copy)
+pub struct Move { pub id: u32, pub ax: Obj, pub to: Rect, pub place: bool, pub size: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Tile
+    Float
+}
+
+/// A window that a scan found. `ax` is retained.
+@derive(Copy)
+pub struct Found { pub id: u32, pub ax: Obj, pub at: Rect, pub kind: Kind }
+
+@derive(Copy)
+pub struct Job {
+    pub task: Task
+    pub wm: Ref
+    pub pid: i32
+    /// Retained while the job lives, like every `ax` in `moves`.
+    pub app: Obj
+    /// Made by the first scan.
+    pub watch: Option<Obj>
+    pub seen: std.ffi.CFn<fn(Obj, Obj, Obj, Ref) -> ()>
+    pub back: std.ffi.CFn<fn(JobRef) -> ()>
+    pub moves: std.ffi.MutPtr<Move>
+    pub found: std.ffi.MutPtr<Found>
+    pub count: u64
+    /// The app answered.
+    pub ok: bool
+    /// The app turned on animations for screen readers, which also slow down every move.
+    pub enhanced: bool
+    pub focused: u32
+}
+
+pub fn JobRef.read(r: JobRef) -> Job needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Job>(r.raw).read() }
+pub fn JobRef.write(r: JobRef, j: Job) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Job>(r.raw).write(j) }
+
+pub fn new_job(j: Job) -> JobRef needs { Mac, std.Unsafe } {
+    let r = JobRef { raw: Runtime.calloc(1, std.mem.size_of<Job>()) }
+    r.write(j)
+    r
+}
+
+/// Frees a job and all it holds.
+pub fn end_job(r: JobRef) needs { Mac, std.Unsafe } {
+    let j = r.read()
+    for i in 0..j.count {
+        if j.task is .Scan { System.cf_release(j.found.read_at(i).ax) } else { System.cf_release(j.moves.read_at(i).ax) }
+    }
+    if !j.moves.is_null() { Runtime.free(j.moves.raw()) }
+    if !j.found.is_null() { Runtime.free(j.found.raw()) }
+    System.cf_release(j.app)
+    Runtime.free(r.raw)
+}
+
+priv fn set_pair(e: Obj, name: str, kind: u32, a: f64, b: f64) needs { Mac, std.Unsafe } {
+    let v = System.value_new(kind, [a, b])
+    let _ = System.ax_set(e, ns(name), v)
+    System.cf_release(v)
+}
+
+priv fn set_flag(e: Obj, name: str, on: bool) needs { Mac, std.Unsafe } {
+    let _ = System.ax_set(e, ns(name), Foundation.number_bool(Foundation.number_class(), on))
+}
+
+/// The attribute as an autoreleased object.
+priv fn get(e: Obj, name: str) -> Option<Obj> needs { Mac, std.Unsafe } {
+    let out: Option<Obj> = .None
+    if System.ax_get(e, ns(name), mut out) != 0 { return .None }
+    if out is .Some(v) { .Some(Foundation.autorelease(v)) } else { .None }
+}
+
+priv fn is_true(o: Obj) -> bool needs { Mac, std.Unsafe } {
+    Foundation.is_kind(o, Foundation.number_class()) && Foundation.boolean(o)
+}
+
+priv fn is_text(o: Obj, s: str) -> bool needs { Mac, std.Unsafe } {
+    Foundation.is_kind(o, Foundation.string_class()) && Foundation.string_eq(o, ns(s))
+}
+
+priv fn window_id(w: Obj) -> u32 needs { Mac, std.Unsafe } {
+    let id: u32 = 0
+    if System.ax_window_id(w, mut id) == 0 { id } else { 0 }
+}
+
+priv fn pair(v: Obj, kind: u32) -> Option<Point> needs { Mac, std.Unsafe } {
+    if System.cf_class(v) != System.value_class() || System.value_kind(v) != kind { return .None }
+    let p = Point { x: 0.0, y: 0.0 }
+    if System.value_get(v, kind, mut p) { .Some(p) } else { .None }
+}
+
+/// Reads one window. `None` is for what is not an ordinary window, or is minimized or in full screen.
+priv fn look(w: Obj, names: Obj) -> Option<Found> needs { Mac, std.Unsafe } {
+    let id = window_id(w)
+    if id == 0 { return .None }
+    let got: Option<Obj> = .None
+    if System.ax_get_many(w, names, 0, mut got) != 0 { return .None }
+    let .Some(vals) = got else { return .None }
+    let _ = Foundation.autorelease(vals)
+    if Foundation.count(vals) != 7 || !is_text(Foundation.at(vals, 0), "AXWindow") { return .None }
+    let role = Foundation.at(vals, 1)
+    let standard = is_text(role, "AXStandardWindow")
+    if !standard && !is_text(role, "AXDialog") && !is_text(role, "AXSystemDialog") { return .None }
+    if is_true(Foundation.at(vals, 4)) || is_true(Foundation.at(vals, 5)) { return .None }
+    let .Some(p) = pair(Foundation.at(vals, 2), 1) else { return .None }
+    let .Some(s) = pair(Foundation.at(vals, 3), 2) else { return .None }
+    let resizes = false
+    let _ = System.ax_can_set(w, ns("AXSize"), mut resizes)
+    let kind: Kind = if standard && resizes && !is_true(Foundation.at(vals, 6)) { .Tile } else { .Float }
+    .Some(Found { id, ax: w, at: Rect { x: p.x, y: p.y, w: s.x, h: s.y }, kind })
+}
+
+priv fn scan(mut j: Job) needs { Mac, std.Unsafe } {
+    if j.watch.is_none() {
+        let made: Option<Obj> = .None
+        if System.watch_new(j.pid, j.seen, mut made) == 0 && made is .Some(o) {
+            let sure = true
+            for name in ["AXWindowCreated", "AXFocusedWindowChanged", "AXWindowMiniaturized", "AXWindowDeminiaturized", "AXWindowMoved", "AXWindowResized"] {
+                let e = System.watch_add(o, j.app, ns(name), j.wm)
+                // An app that is still starting can't be watched yet. -25204: it did not answer.
+                if e == -25204 || e == -25211 { sure = false }
+            }
+            if sure { j.watch = .Some(o) } else { System.cf_release(o) }
+        }
+    }
+    let .Some(list) = get(j.app, "AXWindows") else { return }
+    if j.watch.is_none() { return }
+    let names = fresh(Foundation.array_class())
+    for name in ["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXMinimized", "AXFullScreen", "AXModal"] { Foundation.add(names, ns(name)) }
+    let n = std.num.min(Foundation.count(list), MAX_WINDOWS)
+    for i in 0..n {
+        let w = Foundation.at(list, i)
+        if look(w, names) is .Some(f) {
+            if j.watch is .Some(o) { let _ = System.watch_add(o, f.ax, ns("AXUIElementDestroyed"), j.wm) }
+            j.found.write_at(j.count, Found { ax: System.cf_retain(f.ax), ..f })
+            j.count += 1
+        }
+    }
+    if get(j.app, "AXFocusedWindow") is .Some(w) { j.focused = window_id(w) }
+    if get(j.app, "AXEnhancedUserInterface") is .Some(v) { j.enhanced = is_true(v) }
+    j.ok = true
+}
+
+priv fn frames(j: Job) needs { Mac, std.Unsafe } {
+    if j.enhanced { set_flag(j.app, "AXEnhancedUserInterface", false) }
+    for i in 0..j.count {
+        let m = j.moves.read_at(i)
+        // macOS limits the size to the screen the window is on, so a window grows after it has moved.
+        if m.place { set_pair(m.ax, "AXPosition", 1, m.to.x, m.to.y) }
+        if m.size {
+            set_pair(m.ax, "AXSize", 2, m.to.w, m.to.h)
+            set_pair(m.ax, "AXPosition", 1, m.to.x, m.to.y)
+        }
+    }
+    if j.enhanced { set_flag(j.app, "AXEnhancedUserInterface", true) }
+}
+
+priv fn focus(j: Job) needs { Mac, std.Unsafe } {
+    if j.count > 0 {
+        let w = j.moves.read_at(0).ax
+        set_flag(w, "AXMain", true)
+        let _ = System.ax_do(w, ns("AXRaise"))
+    }
+    // This moves only the chosen window forward, not all windows of the app.
+    set_flag(j.app, "AXFrontmost", true)
+}
+
+/// Does a job. Runs on the app's queue.
+pub fn work(r: JobRef) needs { Mac, std.Unsafe } {
+    let j = r.read()
+    match j.task {
+        .Scan => scan(mut j)
+        .Frames => frames(j)
+        .Focus => focus(j)
+    }
+    r.write(j)
+}

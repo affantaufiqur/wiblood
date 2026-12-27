@@ -1,0 +1,160 @@
+/// Everything Wiblood remembers.
+///
+/// It lives in one box, because macOS callbacks can only hold a number. Each callback opens the box
+/// with `with_wm`. All of them run on the main thread, one at a time.
+namespace wiblood
+
+@derive(Copy)
+pub struct App {
+    pub pid: i32
+    pub ax: Obj
+    pub queue: Obj
+    pub watch: Option<Obj>
+    /// A job of this app is on its queue. There is never more than one.
+    pub busy: bool
+    /// Its windows must be listed again.
+    pub scan: bool
+    /// The next scan answers a change of the focus. Other scans say nothing about it.
+    pub news: bool
+    /// Its windows were listed at least once.
+    pub known: bool
+    pub enhanced: bool
+    /// The window to bring to the front.
+    pub focus: Option<u32>
+    /// Failed scans in a row.
+    pub misses: u32
+}
+
+@derive(Copy)
+pub struct Win {
+    pub id: u32
+    pub pid: i32
+    pub ax: Obj
+    pub kind: Kind
+    /// Its real place, from the last scan or the last order.
+    pub at: Rect
+    /// Its place in the layout now, and the start and end of its movement.
+    pub pos: Rect
+    pub from_: Rect
+    pub to: Rect
+    pub moving: bool
+    /// It belongs to what is on screen, though it can be scrolled out.
+    pub shown: bool
+    /// The last order, and the next one.
+    pub sent: Rect
+    pub goal: Rect
+    /// How often it went back to a wrong place since the last change of the layout.
+    pub fixes: u32
+    /// It got a new size at the start of its movement. macOS limits a size to what fits on screen at
+    /// that moment, so it gets the size again at the end.
+    pub grows: bool
+    /// The user pulled at its edge.
+    pub pulled: bool
+}
+
+/// A scan to do later.
+@derive(Copy)
+pub struct Check { pub pid: i32, pub due: u64 }
+
+@derive(Copy)
+pub struct Held { pub binding: u64, pub since: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// No Accessibility permission.
+    Locked
+    /// Another window manager is open.
+    Blocked
+    /// The first scans are on their way.
+    Starting
+    Running
+}
+
+pub struct Wm {
+    pub self_: Ref
+    pub phase: Phase
+    pub desk: Desk
+    pub apps: Vec<App>
+    pub wins: Vec<Win>
+    pub checks: Vec<Check>
+    /// Owners from the saved layout, until the first scans are done.
+    pub owners: Vec<Owner>
+    pub started: u64
+
+    /// The whole display, and the part for windows.
+    pub screen: Rect
+    pub area: Rect
+    /// The macOS Space that Wiblood arranges. It leaves the others alone.
+    pub space: u64
+
+    /// The movement on screen started then.
+    pub moving: bool
+    pub since: u64
+    /// For the log: frames of this movement, the time of the last one, and the longest wait.
+    pub frames: u64
+    pub last_frame: u64
+    pub worst_wait: u64
+    pub link: Option<Obj>
+
+    /// The window that Wiblood focused last. Until the time is over, another window that comes to the
+    /// front is a late answer to an older order, so Wiblood asks for this one again, once.
+    pub want: Option<u32>
+    pub want_until: u64
+    pub want_again: bool
+
+    pub controller: Obj
+    pub status: Option<Obj>
+    pub border: Option<Obj>
+    pub border_at: Rect
+    pub border_on: bool
+
+    pub bindings: Vec<Binding>
+    pub keys: Vec<u64>
+    pub held: Option<Held>
+    /// The open end of the pipe to the guard. See `guard.blood`.
+    pub guard: u64
+
+    pub debug: bool
+    /// Only windows of this app name, for tests.
+    pub only_test: bool
+    pub seen: std.ffi.CFn<fn(Obj, Obj, Obj, Ref) -> ()>
+    pub work: std.ffi.CFn<fn(JobRef) -> ()>
+    pub back: std.ffi.CFn<fn(JobRef) -> ()>
+}
+
+pub fn Wm.app(m: Wm, pid: i32) -> Option<u64> { m.apps.find_index { a => a.pid == pid } }
+
+pub fn Wm.win(m: Wm, id: u32) -> Option<u64> { m.wins.find_index { w => w.id == id } }
+
+pub fn log(m: Wm, s: str) needs { Mac, std.Unsafe } {
+    if m.debug {
+        let line = "${System.now(CLOCK) / 1000000} ${s}\n"
+        let _ = System.out(1, line, line.len())
+    }
+}
+
+/// Calls a method of the controller on the main thread, once, after `secs`.
+pub fn later(m: Wm, name: std.ffi.CStr, secs: f64) needs { Mac, std.Unsafe } {
+    let sel = Runtime.sel(name)
+    Foundation.cancel_perform(Foundation.object_class(), m.controller, sel, .None)
+    let modes = fresh(Foundation.array_class())
+    Foundation.add(modes, common_modes())
+    Foundation.perform(m.controller, sel, .None, secs, modes)
+}
+
+/// Scans an app's windows after `secs`.
+pub fn check_in(mut m: Wm, pid: i32, secs: f64) needs { Mac, std.Unsafe } {
+    let due = System.now(CLOCK) + (secs * 1000000000.0).to_u64()
+    m.checks.retain { c => c.pid != pid }
+    m.checks.push(Check { pid, due })
+    arm_checks(m)
+}
+
+/// Sets the timer to the first check.
+pub fn arm_checks(m: Wm) needs { Mac, std.Unsafe } {
+    if m.checks.is_empty() { return }
+    let first = std.u64.MAX
+    for c in m.checks { first = std.num.min(first, c.due) }
+    let now = System.now(CLOCK)
+    later(m, c"check:", if first > now { (first - now).to_f64() / 1000000000.0 } else { 0.0 })
+}

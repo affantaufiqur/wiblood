@@ -1,0 +1,485 @@
+/// Follows apps, windows and the focus, and carries out shortcuts.
+namespace wiblood
+
+priv const SCAN_TRIES: u32 = 20
+priv const NOWHERE: Rect = Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
+
+/// Whether the managed Space is not on screen: another Space, a full-screen app, or the lock screen.
+/// Accessibility then leaves out windows that still exist, so nothing it says may change the layout.
+pub fn is_away(m: Wm) -> bool needs { Mac, std.Unsafe } {
+    if System.sky_space(System.sky()) != m.space { return true }
+    let .Some(s) = System.session() else { return true }
+    let locked = if Foundation.get(s, ns("CGSSessionScreenIsLocked")) is .Some(v) { Foundation.boolean(v) } else { false }
+    System.cf_release(s)
+    locked
+}
+
+/// Whether the window server still shows a window.
+priv fn on_screen(id: u32) -> bool needs { Mac, std.Unsafe } {
+    let .Some(l) = System.windows(8, id) else { return false }
+    let yes = Foundation.count(l) > 0 && Foundation.get(Foundation.at(l, 0), ns("kCGWindowIsOnscreen")).is_some()
+    System.cf_release(l)
+    yes
+}
+
+/// Whether a window is an ordinary one. Others float over all apps, such as picture in picture.
+priv fn is_ordinary(id: u32) -> bool needs { Mac, std.Unsafe } {
+    let .Some(l) = System.windows(8, id) else { return false }
+    let yes = Foundation.count(l) > 0 && if Foundation.get(Foundation.at(l, 0), ns("kCGWindowLayer")) is .Some(n) { Foundation.double(n) == 0.0 } else { false }
+    System.cf_release(l)
+    yes
+}
+
+pub fn front_pid() -> i32 needs { Mac, std.Unsafe } {
+    if AppKit.front_app(AppKit.workspace(AppKit.workspace_class())) is .Some(a) { AppKit.pid(a) } else { 0 }
+}
+
+// Apps
+
+/// Asks an app for its focused window.
+pub fn focus_news(mut m: Wm, pid: i32) needs { Mac, std.Unsafe } {
+    let .Some(i) = m.app(pid) else { return }
+    m.apps[i].news = true
+    m.apps[i].scan = true
+    pump(mut m, i)
+}
+
+/// Starts to follow an app, or scans it again.
+pub fn add_app(mut m: Wm, app: Obj) needs { Mac, std.Unsafe } {
+    let pid = AppKit.pid(app)
+    if pid <= 0 || pid == System.my_pid() || AppKit.policy(app) != 0 { return }
+    if m.only_test {
+        let .Some(name) = AppKit.app_name(app) else { return }
+        if !Foundation.string_eq(name, ns("test-window")) { return }
+    }
+    if m.app(pid) is .Some(i) {
+        m.apps[i].scan = true
+        pump(mut m, i)
+        return
+    }
+    m.apps.push(App {
+        pid, ax: System.ax_app(pid), queue: System.queue_new(c"wiblood.app", 0), watch: .None
+        busy: false, scan: true, news: false, known: false, enhanced: false, focus: .None, misses: 0
+    })
+    pump(mut m, m.apps.len() - 1)
+}
+
+pub fn add_apps(mut m: Wm) needs { Mac, std.Unsafe } {
+    let apps = AppKit.running_apps(AppKit.workspace(AppKit.workspace_class()))
+    for i in 0..Foundation.count(apps) { add_app(mut m, Foundation.at(apps, i)) }
+}
+
+priv fn drop_watch(o: Obj) needs { Mac, std.Unsafe } {
+    System.loop_remove(System.main_loop(), System.watch_source(o), common_modes())
+    System.cf_release(o)
+}
+
+priv fn free_app(a: App) needs { Mac, std.Unsafe } {
+    if a.watch is .Some(o) { drop_watch(o) }
+    System.cf_release(a.ax)
+    // Dispatch keeps the queue until its last job is done.
+    System.queue_drop(a.queue)
+}
+
+pub fn remove_app(mut m: Wm, pid: i32) needs { Mac, std.Unsafe } {
+    let .Some(i) = m.app(pid) else { return }
+    free_app(m.apps[i])
+    let _ = take(mut m.apps, i)
+    m.checks.retain { c => c.pid != pid }
+    let gone = [w.id for w in m.wins if w.pid == pid]
+    remove_windows(mut m, gone)
+}
+
+/// Forgets every app and window. The windows stay where they are.
+pub fn forget_all(mut m: Wm) needs { Mac, std.Unsafe } {
+    for a in m.apps { free_app(a) }
+    for w in m.wins { System.cf_release(w.ax) }
+    m.apps.clear()
+    m.wins.clear()
+    m.checks.clear()
+    m.moving = false
+    m.want = .None
+}
+
+// Windows
+
+/// Removes windows from the layout. If the focused one is among them, its neighbor gets the focus.
+priv fn remove_windows(mut m: Wm, gone: Vec<u32>) needs { Mac, std.Unsafe } {
+    if gone.is_empty() { return }
+    let before = m.desk.focused()
+    let shown = false
+    for id in gone {
+        if m.win(id) is .Some(i) {
+            if m.wins[i].shown { shown = true }
+            System.cf_release(m.wins[i].ax)
+            let _ = take(mut m.wins, i)
+        }
+        m.desk.remove(id)
+        log(m, "removed ${id}")
+    }
+    if !(m.phase is .Running) { return }
+    arrange(mut m, shown)
+    if before is .Some(b) && gone.contains(b) { focus_current(mut m) }
+}
+
+/// Puts Wiblood itself in front. It has no window, so the keys go nowhere. macOS ignores an app that
+/// does this with AppKit from the background, but it accepts Accessibility, from another thread.
+priv fn focus_nothing(m: Wm) needs { Mac, std.Unsafe } {
+    let me = System.ax_app(System.my_pid())
+    let q = System.queue_new(c"wiblood.self", 0)
+    bring_front(m, me, q)
+    System.queue_drop(q)
+    System.cf_release(me)
+}
+
+/// Brings an app to the front, and leaves its windows as they are.
+pub fn bring_front(m: Wm, app: Obj, q: Obj) needs { Mac, std.Unsafe } {
+    let job = new_job(Job {
+        task: .Focus, wm: m.self_, pid: 0, app: System.cf_retain(app), watch: .None, seen: m.seen, back: m.back
+        moves: std.ffi.MutPtr.null<Move>(), found: std.ffi.MutPtr.null<Found>(), count: 0, ok: false, enhanced: false, focused: 0
+    })
+    System.queue_run(q, job, m.work)
+}
+
+/// Gives the keyboard to the window that the layout has focused.
+pub fn focus_current(mut m: Wm) needs { Mac, std.Unsafe } {
+    let .Some(id) = m.desk.focused() else {
+        // An empty workspace. Without this the keys would still go to a hidden window.
+        m.want = .None
+        focus_nothing(m)
+        draw_border(mut m)
+        return
+    }
+    let .Some(i) = m.win(id) else { return }
+    let .Some(a) = m.app(m.wins[i].pid) else { return }
+    m.want = .Some(id)
+    m.want_until = System.now(CLOCK) + 400000000
+    m.want_again = false
+    m.apps[a].focus = .Some(id)
+    pump(mut m, a)
+    draw_border(mut m)
+}
+
+/// The user, or an app, focused a window without a shortcut.
+priv fn focus_from_outside(mut m: Wm, id: u32) needs { Mac, std.Unsafe } {
+    if m.want is .Some(want) && want != id && System.now(CLOCK) < m.want_until && !m.want_again {
+        log(m, "late focus ${id}, wanted ${want}")
+        focus_current(mut m)
+        m.want_again = true
+        return
+    }
+    if m.want != .Some(id) { m.want = .None }
+    if m.desk.focused() == .Some(id) { return }
+    let .Some(ws) = m.desk.where_is(id) else { return }
+    let here = ws == m.desk.active
+    if !here && m.desk.focused() is .Some(old) && !on_screen(old) {
+        // The focused window has just closed, and macOS chose this one. Stay on this workspace.
+        remove_windows(mut m, [old])
+        return
+    }
+    log(m, "focus from outside ${id}")
+    let _ = m.desk.focus_on(id)
+    arrange(mut m, here)
+    show_status(m)
+}
+
+priv fn near(a: Rect, b: Rect) -> bool {
+    std.f64.abs(a.x - b.x) < 3.0 && std.f64.abs(a.y - b.y) < 3.0 && std.f64.abs(a.w - b.w) < 3.0 && std.f64.abs(a.h - b.h) < 3.0
+}
+
+priv fn new_win(f: Found, pid: i32) -> Win needs { Mac } {
+    Win {
+        id: f.id, pid, ax: System.cf_retain(f.ax), kind: f.kind, at: f.at, pos: f.at, from_: f.at, to: f.at
+        moving: false, shown: false, sent: f.at, goal: f.at, fixes: 0, grows: false, pulled: false
+    }
+}
+
+/// A new window joins the layout, in the workspace on screen.
+priv fn admit(mut m: Wm, f: Found, pid: i32) needs { Mac, std.Unsafe } {
+    m.wins.push(new_win(f, pid))
+    log(m, "new ${f.id} ${f.kind} ${f.at}")
+    // The saved layout may know it already.
+    if m.desk.where_is(f.id).is_some() { return }
+    if f.kind is .Tile {
+        m.desk.add(f.id, m.desk.active)
+    } else {
+        m.desk.add_float(f.id, m.desk.active, on_area(f.at, m.area, 0))
+    }
+}
+
+/// Moves a rectangle into the area, if it is not there. `n` keeps several of them apart.
+pub fn on_area(r: Rect, area: Rect, n: u64) -> Rect {
+    let w = std.f64.min(r.w, area.w)
+    let h = std.f64.min(r.h, area.h)
+    let inside = r.x >= area.x - GAP && r.x + w <= area.x + area.w + GAP && r.y >= area.y - GAP && r.y + h <= area.y + area.h + GAP
+    if inside { return r }
+    let out = r.x + r.w < area.x + 40.0 || r.x > area.x + area.w - 40.0 || r.y > area.y + area.h - 40.0
+    let step = (n % 12).to_f64() * 28.0
+    let x = if out { area.x + 28.0 + step } else { r.x }
+    let y = if out { area.y + 28.0 + step } else { r.y }
+    let x = std.f64.max(area.x, std.f64.min(x, area.x + area.w - w))
+    let y = std.f64.max(area.y, std.f64.min(y, area.y + area.h - h))
+    Rect { x, y, w, h }
+}
+
+/// Compares an app's windows with what Wiblood knows about them.
+priv fn scanned(mut m: Wm, j: Job) needs { Mac, std.Unsafe } {
+    let .Some(ai) = m.app(j.pid) else { return }
+    if !j.ok {
+        m.apps[ai].misses += 1
+        if m.apps[ai].misses < SCAN_TRIES { check_in(mut m, j.pid, 0.5) } else { m.apps[ai].known = true }
+        return
+    }
+    m.apps[ai].misses = 0
+    let news = m.apps[ai].news
+    m.apps[ai].news = false
+    m.apps[ai].known = true
+    m.apps[ai].enhanced = j.enhanced
+    let away = is_away(m)
+    if away { return }
+
+    let fresh_: Vec<Found> = []
+    let seen: Vec<u32> = []
+    for i in 0..j.count {
+        let f = j.found.read_at(i)
+        if AppKit.app_for_pid(AppKit.running_class(), j.pid) is .Some(a) && AppKit.app_hidden(a) { continue }
+        seen.push(f.id)
+        if m.win(f.id).is_none() && is_ordinary(f.id) { fresh_.push(f) }
+    }
+    let gone = [w.id for w in m.wins if w.pid == j.pid && !seen.contains(w.id)]
+
+    // A tab is a window of its own. The app hides one and shows another at the same place.
+    let changed = false
+    while !gone.is_empty() && !fresh_.is_empty() {
+        let .Some(f) = take(mut fresh_, 0) else { break }
+        let .Some(old) = take(mut gone, 0) else { break }
+        if m.win(old) is .Some(i) {
+            log(m, "swap ${old} -> ${f.id}")
+            let w = m.wins[i]
+            System.cf_release(w.ax)
+            m.wins[i] = Win { id: f.id, ax: System.cf_retain(f.ax), at: f.at, sent: f.at, ..w }
+            m.desk.replace(old, f.id)
+            changed = true
+        }
+    }
+    for f in fresh_ {
+        if m.phase is .Running {
+            // Perhaps a new tab whose old one is not hidden yet. Look once more.
+            let twin = false
+            for w in m.wins { if w.pid == j.pid && w.shown && near(w.at, f.at) { twin = true } }
+            if twin && !m.owners.contains(Owner { id: f.id, pid: j.pid }) {
+                m.owners.push(Owner { id: f.id, pid: j.pid })
+                check_in(mut m, j.pid, 0.15)
+                continue
+            }
+            m.owners.retain { o => o.id != f.id }
+        }
+        admit(mut m, f, j.pid)
+        changed = true
+    }
+    remove_windows(mut m, gone)
+    if !(m.phase is .Running) { return }
+    if changed { arrange(mut m, true) }
+    settle(mut m, j)
+    log(m, "scan ${j.pid} news ${news} front ${front_pid()} focused ${j.focused}")
+    if news && j.focused != 0 && front_pid() == j.pid { focus_from_outside(mut m, j.focused) }
+    if changed { draw_border(mut m) }
+}
+
+/// Compares real places with orders, and learns from the difference.
+priv fn settle(mut m: Wm, j: Job) needs { Mac, std.Unsafe } {
+    if m.moving { return }
+    let held = System.button_down(0, 0)
+    let again = false
+    let changed = false
+    for k in 0..j.count {
+        let f = j.found.read_at(k)
+        let .Some(i) = m.win(f.id) else { continue }
+        let w = m.wins[i]
+        // An order that is still on its way.
+        if !w.shown || w.goal != w.sent { continue }
+        if held {
+            again = true
+            continue
+        }
+        w.at = f.at
+        let out = is_out(w.to, m.screen)
+        if w.kind is .Float {
+            if !is_out(f.at, m.screen) {
+                for fl in mut m.desk.floats { if fl.id == w.id { fl.at = f.at } }
+                w.pos = f.at
+                w.to = f.at
+                w.goal = f.at
+                w.sent = f.at
+            }
+        } else if w.pulled && !out {
+            w.pulled = false
+            if std.f64.abs(f.at.w - w.goal.w) > 3.0 && m.desk.where_is(w.id) == .Some(m.desk.active) {
+                let s = m.desk.active
+                let focus = m.desk.strips[s].focus
+                if m.desk.strips[s].find(w.id) is .Some(spot) {
+                    m.desk.strips[s].focus = spot.col
+                    m.desk.strips[s].set_width((f.at.w + GAP) / (m.area.w + GAP))
+                    m.desk.strips[s].focus = focus
+                }
+            }
+            w.sent = NOWHERE
+            changed = true
+        } else if !out && (f.at.w > w.goal.w + 1.0 || f.at.h > w.goal.h + 1.0) {
+            let lw = if f.at.w > w.goal.w + 1.0 { f.at.w } else { 0.0 }
+            let lh = if f.at.h > w.goal.h + 1.0 { f.at.h } else { 0.0 }
+            if m.desk.limit(w.id, lw, lh) {
+                log(m, "limit ${w.id} ${lw} ${lh}")
+                changed = true
+            }
+        } else if w.fixes < 2 && !out && (f.at.w < w.goal.w - 1.0 || f.at.h < w.goal.h - 1.0) {
+            w.fixes += 1
+            w.sent = NOWHERE
+            again = true
+        } else if w.fixes < 2 && (std.f64.abs(f.at.x - w.goal.x) > 2.0 || (!out && std.f64.abs(f.at.y - w.goal.y) > 2.0)) {
+            log(m, "back ${w.id} at ${f.at} goal ${w.goal}")
+            w.fixes += 1
+            w.sent = NOWHERE
+            again = true
+        }
+        m.wins[i] = w
+    }
+    if again { check_in(mut m, j.pid, if held { 0.1 } else { 0.25 }) }
+    if changed { arrange(mut m, true) } else if m.app(j.pid) is .Some(a) { pump(mut m, a) }
+}
+
+/// A job came back from an app's queue.
+pub fn job_done(mut m: Wm, r: JobRef) needs { Mac, std.Unsafe } {
+    let j = r.read()
+    let at = m.app(j.pid)
+    if at is .Some(i) {
+        m.apps[i].busy = false
+        if m.apps[i].watch.is_none() && j.watch is .Some(o) {
+            m.apps[i].watch = .Some(o)
+            System.loop_add(System.main_loop(), System.watch_source(o), common_modes())
+        }
+        if j.task is .Scan { scanned(mut m, j) }
+        if j.task is .Frames && !m.moving { check_in(mut m, j.pid, 0.25) }
+        if m.app(j.pid) is .Some(k) { pump(mut m, k) }
+        if m.phase is .Starting { try_begin(mut m) }
+    } else if j.task is .Scan && j.watch is .Some(o) {
+        // The app ended during its first scan.
+        System.cf_release(o)
+    }
+    end_job(r)
+}
+
+/// Does the scans that are due.
+pub fn run_checks(mut m: Wm) needs { Mac, std.Unsafe } {
+    let now = System.now(CLOCK)
+    let due = [c.pid for c in m.checks if c.due <= now + 2000000]
+    m.checks.retain { c => c.due > now + 2000000 }
+    for pid in due {
+        if m.app(pid) is .Some(i) {
+            m.apps[i].scan = true
+            pump(mut m, i)
+        }
+    }
+    arm_checks(m)
+}
+
+/// An app reported a change of a window.
+pub fn window_event(mut m: Wm, element: Obj, name: Obj) needs { Mac, std.Unsafe } {
+    let pid: i32 = 0
+    if System.ax_pid(element, mut pid) != 0 { return }
+    let .Some(i) = m.app(pid) else { return }
+    let resized = Foundation.string_eq(name, ns("AXWindowResized"))
+    if resized || Foundation.string_eq(name, ns("AXWindowMoved")) {
+        // Most of these are answers to Wiblood's own orders. Only the user's hand matters.
+        if m.moving || !System.button_down(0, 0) { return }
+        let id: u32 = 0
+        if resized && System.ax_window_id(element, mut id) == 0 && m.win(id) is .Some(k) && m.wins[k].goal == m.wins[k].sent { m.wins[k].pulled = true }
+        check_in(mut m, pid, 0.1)
+        return
+    }
+    m.apps[i].scan = true
+    if Foundation.string_eq(name, ns("AXFocusedWindowChanged")) { m.apps[i].news = true }
+    pump(mut m, i)
+}
+
+// Start and stop
+
+/// Loads the saved layout and lists the windows of every app.
+pub fn begin(mut m: Wm) needs { Mac, std.Unsafe } {
+    forget_all(mut m)
+    let saved = decode(load_text(m))
+    let Saved { desk, owners } = move saved
+    m.desk = move desk
+    m.owners = move owners
+    m.phase = .Starting
+    m.started = System.now(CLOCK)
+    add_apps(mut m)
+    later(m, c"begin:", 2.0)
+}
+
+/// Ends the start when every app has answered, or after two seconds.
+pub fn try_begin(mut m: Wm) needs { Mac, std.Unsafe } {
+    if !(m.phase is .Starting) { return }
+    let late = System.now(CLOCK) - m.started > 1900000000
+    if !late { for a in m.apps { if !a.known { return } } }
+    m.phase = .Running
+    // The saved layout may name windows that are gone, or numbers that belong to other windows now.
+    for o in m.owners {
+        let real = if m.win(o.id) is .Some(i) { m.wins[i].pid == o.pid } else { false }
+        if !real {
+            m.desk.remove(o.id)
+            if m.win(o.id) is .Some(i) { m.desk.add(m.wins[i].id, m.desk.active) }
+        }
+    }
+    m.owners.clear()
+    log(m, "running with ${m.wins.len()} windows")
+    arrange(mut m, false)
+    if m.app(front_pid()) is .Some(i) {
+        m.apps[i].scan = true
+        m.apps[i].news = true
+        pump(mut m, i)
+    }
+    show_status(m)
+    // Wiblood has failed several times in a row: bring the windows back, and leave it at that.
+    if option("failures") >= MAX_FAILURES { let _ = System.kill(System.my_pid(), 15) }
+}
+
+/// Brings every window that is out of reach back on screen, and waits for that. Works at most three
+/// seconds: an app that hangs can't be helped.
+pub fn restore(mut m: Wm) needs { Mac, std.Unsafe } {
+    let group = System.group_new()
+    let n: u64 = 0
+    for a in m.apps {
+        let moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Move>()))
+        let count: u64 = 0
+        for w in m.wins {
+            if w.pid != a.pid || count == MAX_WINDOWS { continue }
+            let to = on_area(w.at, m.area, n)
+            if to == w.at && w.shown { continue }
+            n += 1
+            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to, place: true, size: false })
+            count += 1
+        }
+        let job = new_job(Job {
+            task: .Frames, wm: m.self_, pid: a.pid, app: System.cf_retain(a.ax), watch: a.watch, seen: m.seen, back: m.back
+            moves, found: std.ffi.MutPtr.null<Found>(), count, ok: false, enhanced: a.enhanced, focused: 0
+        })
+        System.group_run(group, a.queue, job, m.work)
+    }
+    let _ = System.group_wait(group, System.time_in(0, 3000000000))
+    log(m, "restored ${n} windows")
+    hide_border(mut m)
+}
+
+/// Runs a shortcut.
+pub fn run_action(mut m: Wm, act: Action) needs { Mac, std.Unsafe } {
+    if !(m.phase is .Running) || is_away(m) { return }
+    let ws = m.desk.active
+    let before = m.desk.focused()
+    if !m.desk.act(act, m.area) { return }
+    log(m, "act ${act}")
+    let here = ws == m.desk.active
+    arrange(mut m, here)
+    if !here || m.desk.focused() != before { focus_current(mut m) }
+    if !here { show_status(m) }
+}

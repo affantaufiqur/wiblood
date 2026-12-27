@@ -1,0 +1,210 @@
+/// Puts windows where the layout wants them, with a short movement, and draws the border.
+namespace wiblood
+
+priv const MOVE_NS: f64 = 180000000.0
+priv const BORDER: f64 = 2.0
+/// Roughly the corners of a macOS window.
+priv const CORNER: f64 = 16.0
+
+/// macOS draws at half points on this kind of screen.
+priv fn half(v: f64) -> f64 { std.f64.round(v * 2.0) / 2.0 }
+
+priv fn mix(a: Rect, b: Rect, t: f64) -> Rect {
+    Rect { x: std.f64.lerp(a.x, b.x, t), y: std.f64.lerp(a.y, b.y, t), w: b.w, h: b.h }
+}
+
+priv fn same(a: Rect, b: Rect) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+
+/// The order for a window, from its place in the layout.
+priv fn goal_of(m: Wm, w: Win) -> Rect {
+    // What counts at the edge is the real width, which some apps choose themselves.
+    let real = Rect { w: w.at.w, h: w.at.h, ..w.pos }
+    if !w.shown { return tucked(Rect { x: m.area.x, w: w.at.w, h: w.at.h, ..m.area }, m.screen) }
+    let size = if w.kind is .Tile { w.pos } else { real }
+    if !is_out(real, m.screen) { return Rect { x: half(w.pos.x), y: half(w.pos.y), w: size.w, h: size.h } }
+    let edge = if m.moving && w.moving { at_edge(real, m.screen) } else { tucked(real, m.screen) }
+    Rect { x: edge.x, y: edge.y, w: size.w, h: size.h }
+}
+
+/// Works out the layout again and moves every window to its place.
+pub fn arrange(mut m: Wm, smooth: bool) needs { Mac, std.Unsafe } {
+    if !(m.phase is .Running) { return }
+    let places = m.desk.places(m.area)
+    let start = false
+    for p in places {
+        let .Some(i) = m.win(p.id) else { continue }
+        let w = m.wins[i]
+        let was = w.shown
+        w.shown = p.shown
+        w.fixes = 0
+        if p.shown {
+            w.to = if p.tiled { p.at } else { Rect { w: w.at.w, h: w.at.h, ..p.at } }
+            w.moving = smooth && was && p.tiled && (w.pos.x != w.to.x || w.pos.y != w.to.y)
+            if w.moving {
+                w.grows = w.to.w != w.sent.w || w.to.h != w.sent.h
+                w.from_ = w.pos
+                w.pos = Rect { w: w.to.w, h: w.to.h, ..w.pos }
+                start = true
+            } else {
+                w.pos = w.to
+            }
+        } else {
+            w.moving = false
+        }
+        m.wins[i] = w
+    }
+    m.moving = start
+    m.since = System.now(CLOCK)
+    m.frames = 0
+    m.last_frame = m.since
+    m.worst_wait = 0
+    if m.link is .Some(l) { AppKit.link_pause(l, !start) }
+    send(mut m)
+    later(m, c"save:", 1.0)
+}
+
+/// Gives every app its new orders.
+priv fn send(mut m: Wm) needs { Mac, std.Unsafe } {
+    for i in 0..m.wins.len() {
+        let w = m.wins[i]
+        w.goal = goal_of(m, w)
+        m.wins[i] = w
+    }
+    for i in 0..m.apps.len() { pump(mut m, i) }
+    draw_border(mut m)
+}
+
+/// One frame of a movement.
+pub fn tick(mut m: Wm) needs { Mac, std.Unsafe } {
+    if !m.moving {
+        if m.link is .Some(l) { AppKit.link_pause(l, true) }
+        return
+    }
+    let now = System.now(CLOCK)
+    m.frames += 1
+    m.worst_wait = std.num.max(m.worst_wait, now - m.last_frame)
+    m.last_frame = now
+    let t = (now - m.since).to_f64() / MOVE_NS
+    for i in 0..m.wins.len() {
+        let w = m.wins[i]
+        if w.moving {
+            w.pos = mix(w.from_, w.to, ease(t))
+            if t >= 1.0 {
+                w.moving = false
+                if w.grows { w.sent = Rect { w: 0.0, ..w.sent } }
+                w.grows = false
+            }
+            m.wins[i] = w
+        }
+    }
+    if t >= 1.0 {
+        m.moving = false
+        log(m, "moved in ${m.frames} frames, longest wait ${m.worst_wait / 1000} us")
+        if m.link is .Some(l) { AppKit.link_pause(l, true) }
+    }
+    send(mut m)
+}
+
+/// Puts the next job on an app's queue, if it is free: first the focus, then moves, then a scan.
+pub fn pump(mut m: Wm, i: u64) needs { Mac, std.Unsafe } {
+    let a = m.apps[i]
+    if a.busy { return }
+    let moves = std.ffi.MutPtr.null<Move>()
+    let found = std.ffi.MutPtr.null<Found>()
+    let count: u64 = 0
+    let task: Task = .Scan
+    if a.focus is .Some(id) {
+        a.focus = .None
+        if m.win(id) is .Some(k) {
+            moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(1, std.mem.size_of<Move>()))
+            moves.write_at(0, Move { id, ax: System.cf_retain(m.wins[k].ax), to: m.wins[k].goal, place: false, size: false })
+            count = 1
+            task = .Focus
+        }
+    }
+    if count == 0 {
+        for k in 0..m.wins.len() {
+            let w = m.wins[k]
+            if w.pid != a.pid || same(w.goal, w.sent) || count == MAX_WINDOWS { continue }
+            if moves.is_null() { moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Move>())) }
+            let place = w.goal.x != w.sent.x || w.goal.y != w.sent.y
+            let size = w.kind is .Tile && (w.goal.w != w.sent.w || w.goal.h != w.sent.h)
+            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to: w.goal, place, size })
+            count += 1
+            w.sent = w.goal
+            w.at = if size { w.goal } else { Rect { w: w.at.w, h: w.at.h, ..w.goal } }
+            m.wins[k] = w
+        }
+        if count > 0 { task = .Frames }
+    }
+    if count == 0 {
+        if !a.scan {
+            m.apps[i] = a
+            return
+        }
+        a.scan = false
+        found = std.ffi.MutPtr.from_raw<Found>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Found>()))
+    }
+    a.busy = true
+    m.apps[i] = a
+    let job = new_job(Job {
+        task, wm: m.self_, pid: a.pid, app: System.cf_retain(a.ax), watch: a.watch, seen: m.seen, back: m.back
+        moves, found, count, ok: false, enhanced: a.enhanced, focused: 0
+    })
+    System.queue_run(a.queue, job, m.work)
+}
+
+// The border
+
+/// Flips a rectangle between the top-left corner that Accessibility uses and the bottom-left corner of AppKit.
+pub fn flip(r: Rect, screen_h: f64) -> Rect { Rect { y: screen_h - r.y - r.h, ..r } }
+
+priv fn make_border() -> Obj needs { Mac, std.Unsafe } {
+    let p = AppKit.panel_init(Foundation.alloc(AppKit.panel_class()), Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 128, 2, true)
+    AppKit.set_release_on_close(p, false)
+    AppKit.set_opaque(p, false)
+    AppKit.set_background(p, AppKit.clear_color(AppKit.color_class()))
+    AppKit.set_shadow(p, false)
+    AppKit.set_hides(p, false)
+    AppKit.set_ignores_mouse(p, true)
+    AppKit.set_animation(p, 2)
+    // Stays in Mission Control, and out of the window cycle.
+    AppKit.set_collection(p, 16 | 64)
+    let layer = fresh(AppKit.layer_class())
+    AppKit.set_border_width(layer, BORDER)
+    AppKit.set_border_color(layer, AppKit.cg_color(AppKit.rgb(AppKit.color_class(), 0.085, 1.0, 0.979, 1.0)))
+    AppKit.set_corner_radius(layer, CORNER + BORDER)
+    AppKit.set_corner_curve(layer, ns("continuous"))
+    let v = AppKit.content(p)
+    AppKit.set_layer(v, layer)
+    AppKit.set_wants_layer(v, true)
+    p
+}
+
+pub fn hide_border(mut m: Wm) needs { Mac, std.Unsafe } {
+    if m.border is .Some(b) { AppKit.order_out(b, .None) }
+    m.border_at = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Puts the border around the focused window.
+pub fn draw_border(mut m: Wm) needs { Mac, std.Unsafe } {
+    let target: Option<Win> = .None
+    if m.border_on && m.phase is .Running && m.desk.focused() is .Some(id) && m.win(id) is .Some(i) {
+        if m.wins[i].shown { target = .Some(m.wins[i]) }
+    }
+    let .Some(w) = target else {
+        hide_border(mut m)
+        return
+    }
+    if m.border.is_none() { m.border = .Some(make_border()) }
+    let .Some(b) = m.border else { return }
+    let r = Rect { x: w.goal.x - BORDER, y: w.goal.y - BORDER, w: w.at.w + BORDER * 2.0, h: w.at.h + BORDER * 2.0 }
+    let old = m.border_at
+    if !same(r, old) {
+        let f = flip(r, m.screen.h)
+        if r.w == old.w && r.h == old.h { AppKit.set_origin(b, Point { x: f.x, y: f.y }) } else { AppKit.set_frame(b, f, true) }
+        m.border_at = r
+    }
+    // Just below the window, so that it covers neither the window nor what is on top of it.
+    AppKit.order(b, -1, w.id.to_i64())
+}

@@ -1,0 +1,109 @@
+/// The shortcuts and what they do to the layout, with no macOS calls.
+namespace wiblood
+
+/// Carbon modifier bits.
+priv const SHIFT: u32 = 0x200
+priv const OPTION: u32 = 0x800
+priv const CONTROL: u32 = 0x1000
+
+/// Virtual key codes of 1 to 9. They name key positions, so they are the same on every layout.
+priv const DIGITS: [u32; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Focus { dir: Dir }
+    MoveWindow { dir: Dir }
+    MoveColumn { dir: Dir }
+    Preset { up: bool }
+    Widen { by: f64 }
+    Full
+    /// The whole width of the screen, for the column.
+    Wide
+    /// The free width next to the other columns.
+    Fill
+    Stretch { by: f64 }
+    Level
+    Balance
+    Show { ws: u64 }
+    Send { ws: u64 }
+}
+
+@derive(Copy)
+pub struct Binding { pub key: u32, pub mods: u32, pub act: Action, pub repeats: bool }
+
+/// Every shortcut. macOS knows each one by its place in this list.
+pub fn bindings() -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    let arrows: [(u32, Dir); 4] = [(123, .Left), (124, .Right), (125, .Down), (126, .Up)]
+    for i in 0..4 {
+        let dir = arrows[i].1
+        out.push(Binding { key: arrows[i].0, mods: OPTION, act: .Focus(dir), repeats: true })
+        out.push(Binding { key: arrows[i].0, mods: OPTION | SHIFT, act: .MoveWindow(dir), repeats: false })
+        if dir is .Left | .Right {
+            out.push(Binding { key: arrows[i].0, mods: CONTROL | OPTION | SHIFT, act: .MoveColumn(dir), repeats: false })
+        }
+    }
+    out.push(Binding { key: 47, mods: OPTION, act: .Preset(true), repeats: false })
+    out.push(Binding { key: 43, mods: OPTION, act: .Preset(false), repeats: false })
+    out.push(Binding { key: 27, mods: OPTION, act: .Widen(-WIDTH_STEP), repeats: true })
+    out.push(Binding { key: 24, mods: OPTION, act: .Widen(WIDTH_STEP), repeats: true })
+    out.push(Binding { key: 36, mods: OPTION, act: .Full, repeats: false })
+    for i in 0..WORKSPACES {
+        out.push(Binding { key: DIGITS[i], mods: OPTION, act: .Show(i), repeats: false })
+        out.push(Binding { key: DIGITS[i], mods: OPTION | SHIFT, act: .Send(i), repeats: false })
+    }
+    out.push(Binding { key: 3, mods: OPTION | SHIFT, act: .Wide, repeats: false })
+    out.push(Binding { key: 3, mods: CONTROL | OPTION, act: .Fill, repeats: false })
+    out.push(Binding { key: 27, mods: OPTION | SHIFT, act: .Stretch(-WIDTH_STEP), repeats: true })
+    out.push(Binding { key: 24, mods: OPTION | SHIFT, act: .Stretch(WIDTH_STEP), repeats: true })
+    out.push(Binding { key: 15, mods: CONTROL | OPTION, act: .Level, repeats: false })
+    out.push(Binding { key: 11, mods: OPTION | SHIFT, act: .Balance, repeats: false })
+    out
+}
+
+/// Does one action. Returns false if nothing changed.
+pub fn Desk.act(mut d: Desk, act: Action, area: Rect) -> bool {
+    let ws = d.active
+    match act {
+        .Show(to) => {
+            if to == ws { return false }
+            d.show(to)
+            return true
+        }
+        .Send(to) => return d.send(to)
+        _ => {}
+    }
+    if d.strips[ws].cols.is_empty() { return false }
+    if d.float.is_some() {
+        // From a floating window, any arrow goes back to the strip. The rest is for columns.
+        if act is .Focus(_) {
+            d.float = .None
+            return true
+        }
+        return false
+    }
+    match act {
+        .Focus(dir) => return d.strips[ws].step(dir)
+        .MoveWindow(dir) => return d.strips[ws].move_window(dir)
+        .MoveColumn(dir) => return d.strips[ws].move_column(dir)
+        .Full => d.strips[ws].toggle_full()
+        .Wide => d.strips[ws].toggle_wide()
+        .Fill => {
+            d.forget_limits()
+            d.strips[ws].fill(area, d.limits)
+        }
+        .Stretch(by) => return d.stretch(by)
+        .Level => d.level()
+        .Balance => d.balance()
+        .Preset(up) => {
+            d.forget_limits()
+            d.strips[ws].set_width(next_preset(d.strips[ws].width(), up))
+        }
+        .Widen(by) => {
+            d.forget_limits()
+            d.strips[ws].set_width(d.strips[ws].width() + by)
+        }
+        .Show(_) | .Send(_) => {}
+    }
+    true
+}

@@ -1,0 +1,45 @@
+/// Keeps windows reachable if Wiblood ends without a chance to put them back.
+///
+/// A small shell waits at the other end of a pipe. When Wiblood quits it says goodbye first. If the
+/// pipe closes without that, the shell opens Wiblood again, which takes over the saved layout. After
+/// three quick failures the new copy only brings the windows back and quits.
+namespace wiblood
+
+pub const MAX_FAILURES: i64 = 3
+
+/// The shell command. A run of more than a minute starts the count of failures again.
+pub fn guard_command(app: str, failures: i64, more: str) -> str {
+    let path = app.replace("'", "'\\''")
+    "s=$$(date +%s); read x && exit 0; n=${failures + 1}; [ $$(($$(date +%s) - s)) -gt 60 ] && n=1; exec /usr/bin/open -g '${path}' --args -failures $$n${more}"
+}
+
+pub fn start_guard(mut m: Wm) needs { Mac, std.Unsafe } {
+    if m.guard != 0 || (m.only_test && option("guard") == 0) { return }
+    let command = guard_command(text_of(Foundation.bundle_path(Foundation.main_bundle(Foundation.bundle_class()))), option("failures"), if m.only_test { " -testonly 1 -guard 1" } else { "" })
+    provide { std.mem.Arena } {
+        m.guard = try { System.pipe_to(std.ffi.CStr.from_str(command)?, c"w") } catch { _ => 0 }
+    }
+}
+
+pub fn end_guard(mut m: Wm) needs { Mac, std.Unsafe } {
+    if m.guard == 0 { return }
+    let _ = System.pipe_write(c"bye\n", m.guard)
+    let _ = System.pipe_end(m.guard)
+    m.guard = 0
+}
+
+priv fn folder() -> Obj needs { Mac, std.Unsafe } { Foundation.string_append(System.home(), ns("/Library/Application Support/Wiblood/")) }
+
+priv fn layout_file(m: Wm) -> Obj needs { Mac, std.Unsafe } {
+    Foundation.string_append(folder(), ns(if m.only_test { "layout-test.txt" } else { "layout.txt" }))
+}
+
+pub fn load_text(m: Wm) -> str needs { Mac, std.Unsafe } {
+    if Foundation.read_file(Foundation.string_class(), layout_file(m), 4, .None) is .Some(s) { text_of(s) } else { "" }
+}
+
+pub fn save_layout(m: Wm) needs { Mac, std.Unsafe } {
+    if !(m.phase is .Running) { return }
+    let owners = m.wins.map { w => Owner { id: w.id, pid: w.pid } }
+    let _ = Foundation.write_file(ns(encode(m.desk, owners)), layout_file(m), true, 4, .None)
+}
