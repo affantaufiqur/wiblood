@@ -22,7 +22,9 @@ priv fn goal_of(m: Wm, w: Win) -> Rect {
     if !w.shown { return tucked(Rect { x: m.area.x, w: w.at.w, h: w.at.h, ..m.area }, m.screen) }
     let size = if w.kind is .Tile { w.pos } else { real }
     if !is_out(real, m.screen) { return Rect { x: half(w.pos.x), y: half(w.pos.y), w: size.w, h: size.h } }
-    let edge = if m.moving && w.moving { at_edge(real, m.screen) } else { tucked(real, m.screen) }
+    // A window that starts and ends out of sight stays in its hiding place.
+    let passes = w.moving && !(is_out(Rect { w: real.w, ..w.from_ }, m.screen) && is_out(Rect { w: real.w, ..w.to }, m.screen))
+    let edge = if passes { at_edge(real, m.screen) } else { tucked(real, m.screen) }
     Rect { x: edge.x, y: edge.y, w: size.w, h: size.h }
 }
 
@@ -117,7 +119,7 @@ pub fn pump(mut m: Wm, i: u64) needs { Mac, std.Unsafe } {
         a.focus = .None
         if m.win(id) is .Some(k) {
             moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(1, std.mem.size_of<Move>()))
-            moves.write_at(0, Move { id, ax: System.cf_retain(m.wins[k].ax), to: m.wins[k].goal, place: false, size: false })
+            moves.write_at(0, Move { id, ax: System.cf_retain(m.wins[k].ax), to: m.wins[k].goal, kind: m.wins[k].kind, place: false, size: false })
             count = 1
             task = .Focus
         }
@@ -129,7 +131,7 @@ pub fn pump(mut m: Wm, i: u64) needs { Mac, std.Unsafe } {
             if moves.is_null() { moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Move>())) }
             let place = w.goal.x != w.sent.x || w.goal.y != w.sent.y
             let size = w.kind is .Tile && (w.goal.w != w.sent.w || w.goal.h != w.sent.h)
-            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to: w.goal, place, size })
+            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to: w.goal, kind: w.kind, place, size })
             count += 1
             w.sent = w.goal
             w.at = if size { w.goal } else { Rect { w: w.at.w, h: w.at.h, ..w.goal } }
@@ -143,13 +145,20 @@ pub fn pump(mut m: Wm, i: u64) needs { Mac, std.Unsafe } {
             return
         }
         a.scan = false
+        // What the app will say about these is mostly known.
+        moves = std.ffi.MutPtr.from_raw<Move>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Move>()))
+        for w in m.wins {
+            if w.pid != a.pid || count == MAX_WINDOWS { continue }
+            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to: w.goal, kind: w.kind, place: false, size: false })
+            count += 1
+        }
         found = std.ffi.MutPtr.from_raw<Found>(Runtime.calloc(MAX_WINDOWS, std.mem.size_of<Found>()))
     }
     a.busy = true
     m.apps[i] = a
     let job = new_job(Job {
         task, wm: m.self_, pid: a.pid, app: System.cf_retain(a.ax), watch: a.watch, seen: m.seen, back: m.back
-        moves, found, count, ok: false, enhanced: a.enhanced, focused: 0
+        moves, move_count: count, found, found_count: 0, ok: false, enhanced: a.enhanced, focused: 0
     })
     System.queue_run(a.queue, job, m.work)
 }
@@ -184,6 +193,7 @@ priv fn make_border() -> Obj needs { Mac, std.Unsafe } {
 pub fn hide_border(mut m: Wm) needs { Mac, std.Unsafe } {
     if m.border is .Some(b) { AppKit.order_out(b, .None) }
     m.border_at = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    m.border_of = 0
 }
 
 /// Puts the border around the focused window.
@@ -205,6 +215,12 @@ pub fn draw_border(mut m: Wm) needs { Mac, std.Unsafe } {
         if r.w == old.w && r.h == old.h { AppKit.set_origin(b, Point { x: f.x, y: f.y }) } else { AppKit.set_frame(b, f, true) }
         m.border_at = r
     }
-    // Just below the window, so that it covers neither the window nor what is on top of it.
-    AppKit.order(b, -1, w.id.to_i64())
+    if m.border_of != w.id { raise_border(mut m, w.id) }
+}
+
+/// Puts the border just below the window, so that it covers neither the window nor what is on top of
+/// it. This is far slower than moving the border, so it must not run for every frame.
+pub fn raise_border(mut m: Wm, id: u32) needs { Mac, std.Unsafe } {
+    if m.border is .Some(b) { AppKit.order(b, -1, id.to_i64()) }
+    m.border_of = id
 }

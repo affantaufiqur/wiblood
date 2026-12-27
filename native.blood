@@ -56,6 +56,7 @@ pub extern service Foundation {
     @objc_class("NSURL") fn url_class() -> Obj
     @objc_class("NSUserDefaults") fn defaults_class() -> Obj
     @objc_class("NSMutableArray") fn array_class() -> Obj
+    @objc_class("NSArray") fn array_kind() -> Obj
     @objc_class("NSMutableDictionary") fn dict_class() -> Obj
     @objc_class("NSDistributedNotificationCenter") fn distributed_class() -> Obj
     @objc_class("NSNotificationCenter") fn center_class() -> Obj
@@ -202,10 +203,11 @@ pub extern service AppKit {
 
 pub extern service System {
     fn windows(options: u32, relative: u32) -> Option<Obj> = "CGWindowListCopyWindowInfo"
-    fn session() -> Option<Obj> = "CGSessionCopyCurrentDictionary"
     fn button_down(source: i32, button: u32) -> bool = "CGEventSourceButtonState"
     fn key_down(source: i32, key: u16) -> bool = "CGEventSourceKeyState"
     fn cf_release(o: Obj) = "CFRelease"
+    fn session() -> Option<Obj> = "CGSessionCopyCurrentDictionary"
+    fn cf_equal(a: Obj, b: Obj) -> bool = "CFEqual"
     fn cf_retain(o: Obj) -> Obj = "CFRetain"
     fn main_loop() -> Obj = "CFRunLoopGetMain"
     fn loop_add(l: Obj, source: Obj, mode: Obj) = "CFRunLoopAddSource"
@@ -228,7 +230,6 @@ pub extern service System {
     fn ax_all() -> Obj = "AXUIElementCreateSystemWide"
     fn ax_timeout(e: Obj, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
     fn ax_pid(e: Obj, mut pid: i32) -> i32 = "AXUIElementGetPid"
-    fn ax_get(e: Obj, name: Obj, mut out: Option<Obj>) -> i32 = "AXUIElementCopyAttributeValue"
     fn ax_get_many(e: Obj, names: Obj, options: u32, mut out: Option<Obj>) -> i32 = "AXUIElementCopyMultipleAttributeValues"
     fn ax_can_set(e: Obj, name: Obj, mut out: bool) -> i32 = "AXUIElementIsAttributeSettable"
     fn ax_set(e: Obj, name: Obj, value: Obj) -> i32 = "AXUIElementSetAttributeValue"

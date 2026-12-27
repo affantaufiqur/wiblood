@@ -6,6 +6,8 @@ priv extern service Callbacks {
     @c_symbol("wiblood_app") fn app() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
     @c_symbol("wiblood_gone") fn gone() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
     @c_symbol("wiblood_space") fn space() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_lock") fn lock() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("wiblood_unlock") fn unlock() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
     @c_symbol("wiblood_screen") fn screen() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
     @c_symbol("wiblood_tick") fn tick() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
     @c_symbol("wiblood_check") fn check() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
@@ -78,10 +80,23 @@ pub fn wiblood_gone(this: Obj, cmd: Obj, note: Option<Obj>) {
     }
 }
 
-/// Another Space came on screen, or the screen was unlocked.
+/// Another Space came on screen.
 @c_fn("wiblood_space")
 pub fn wiblood_space(this: Obj, cmd: Obj, arg: Option<Obj>) {
     provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => space_changed(mut m) } }
+}
+
+@c_fn("wiblood_lock")
+pub fn wiblood_lock(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { let _ = with_wm(wm_of(this)) { mut m => m.locked = true } } }
+
+@c_fn("wiblood_unlock")
+pub fn wiblood_unlock(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe } {
+        let _ = with_wm(wm_of(this)) { mut m =>
+            m.locked = false
+            space_changed(mut m)
+        }
+    }
 }
 
 @c_fn("wiblood_screen")
@@ -329,6 +344,8 @@ priv fn controller_class() -> Obj needs { Mac, std.Unsafe, Callbacks } {
     method(cls, c"app:", Callbacks.app())
     method(cls, c"gone:", Callbacks.gone())
     method(cls, c"space:", Callbacks.space())
+    method(cls, c"lock:", Callbacks.lock())
+    method(cls, c"unlock:", Callbacks.unlock())
     method(cls, c"screen:", Callbacks.screen())
     method(cls, c"tick:", Callbacks.tick())
     method(cls, c"check:", Callbacks.check())
@@ -353,7 +370,7 @@ priv fn new_state() -> Ref needs { Mac, std.Unsafe, Callbacks } {
     let at = Ref { raw: std.hot.box_new<Wm>(Wm {
         self_: Ref { raw: 0 }, phase: .Locked, desk: Desk.new(), apps: [], wins: [], checks: [], owners: [], started: 0
         screen: zero, area: zero, space: 0, moving: false, since: 0, frames: 0, last_frame: 0, worst_wait: 0, link: .None, want: .None, want_until: 0, want_again: false
-        controller, status: .None, border: .None, border_at: zero, border_on: option("noBorder") == 0
+        controller, status: .None, border: .None, border_at: zero, border_of: 0, locked: false, border_on: option("noBorder") == 0
         bindings: bindings(), keys: [], held: .None, guard: 0
         debug: option("debug") == 1, only_test: option("testonly") == 1
         seen: Callbacks.seen(), work: Callbacks.work(), back: Callbacks.back()
@@ -384,7 +401,9 @@ priv fn start(mut m: Wm, app: Obj) needs { Mac, std.Unsafe, Callbacks } {
     let all = Foundation.default_center(Foundation.distributed_class())
     // macOS posts this when the user changes any app's Accessibility permission.
     Foundation.observe(all, c, Runtime.sel(c"access:"), ns("com.apple.accessibility.api"), .None)
-    Foundation.observe(all, c, Runtime.sel(c"space:"), ns("com.apple.screenIsUnlocked"), .None)
+    Foundation.observe(all, c, Runtime.sel(c"lock:"), ns("com.apple.screenIsLocked"), .None)
+    Foundation.observe(all, c, Runtime.sel(c"unlock:"), ns("com.apple.screenIsUnlocked"), .None)
+    m.locked = is_locked()
     if m.debug { Foundation.observe(all, c, Runtime.sel(c"command:"), ns("dev.wiblood.command"), .None) }
 
     // `keyb`: pressed and released.

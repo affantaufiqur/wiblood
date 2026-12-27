@@ -7,7 +7,11 @@ priv const NOWHERE: Rect = Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
 /// Whether the managed Space is not on screen: another Space, a full-screen app, or the lock screen.
 /// Accessibility then leaves out windows that still exist, so nothing it says may change the layout.
 pub fn is_away(m: Wm) -> bool needs { Mac, std.Unsafe } {
-    if System.sky_space(System.sky()) != m.space { return true }
+    m.locked || System.sky_space(System.sky()) != m.space
+}
+
+/// Asks macOS whether the screen is locked. Later changes come as notifications, which cost nothing.
+pub fn is_locked() -> bool needs { Mac, std.Unsafe } {
     let .Some(s) = System.session() else { return true }
     let locked = if Foundation.get(s, ns("CGSSessionScreenIsLocked")) is .Some(v) { Foundation.boolean(v) } else { false }
     System.cf_release(s)
@@ -136,7 +140,7 @@ priv fn focus_nothing(m: Wm) needs { Mac, std.Unsafe } {
 pub fn bring_front(m: Wm, app: Obj, q: Obj) needs { Mac, std.Unsafe } {
     let job = new_job(Job {
         task: .Focus, wm: m.self_, pid: 0, app: System.cf_retain(app), watch: .None, seen: m.seen, back: m.back
-        moves: std.ffi.MutPtr.null<Move>(), found: std.ffi.MutPtr.null<Found>(), count: 0, ok: false, enhanced: false, focused: 0
+        moves: std.ffi.MutPtr.null<Move>(), move_count: 0, found: std.ffi.MutPtr.null<Found>(), found_count: 0, ok: false, enhanced: false, focused: 0
     })
     System.queue_run(q, job, m.work)
 }
@@ -169,7 +173,11 @@ priv fn focus_from_outside(mut m: Wm, id: u32) needs { Mac, std.Unsafe } {
         return
     }
     if m.want != .Some(id) { m.want = .None }
-    if m.desk.focused() == .Some(id) { return }
+    if m.desk.focused() == .Some(id) {
+        // A click brought it above other windows, and the border must follow.
+        if m.border_of == id { raise_border(mut m, id) }
+        return
+    }
     let .Some(ws) = m.desk.where_is(id) else { return }
     let here = ws == m.desk.active
     if !here && m.desk.focused() is .Some(old) && !on_screen(old) {
@@ -240,7 +248,7 @@ priv fn scanned(mut m: Wm, j: Job) needs { Mac, std.Unsafe } {
 
     let fresh_: Vec<Found> = []
     let seen: Vec<u32> = []
-    for i in 0..j.count {
+    for i in 0..j.found_count {
         let f = j.found.read_at(i)
         if AppKit.app_for_pid(AppKit.running_class(), j.pid) is .Some(a) && AppKit.app_hidden(a) { continue }
         seen.push(f.id)
@@ -292,7 +300,7 @@ priv fn settle(mut m: Wm, j: Job) needs { Mac, std.Unsafe } {
     let held = System.button_down(0, 0)
     let again = false
     let changed = false
-    for k in 0..j.count {
+    for k in 0..j.found_count {
         let f = j.found.read_at(k)
         let .Some(i) = m.win(f.id) else { continue }
         let w = m.wins[i]
@@ -348,6 +356,14 @@ priv fn settle(mut m: Wm, j: Job) needs { Mac, std.Unsafe } {
     if changed { arrange(mut m, true) } else if m.app(j.pid) is .Some(a) { pump(mut m, a) }
 }
 
+/// Whether a job moved a window that is in sight. How hidden ones answered can wait.
+priv fn has_sight(m: Wm, j: Job) -> bool needs { std.Unsafe } {
+    for k in 0..j.move_count {
+        if m.win(j.moves.read_at(k).id) is .Some(i) && m.wins[i].shown && !is_out(m.wins[i].to, m.screen) { return true }
+    }
+    false
+}
+
 /// A job came back from an app's queue.
 pub fn job_done(mut m: Wm, r: JobRef) needs { Mac, std.Unsafe } {
     let j = r.read()
@@ -359,7 +375,8 @@ pub fn job_done(mut m: Wm, r: JobRef) needs { Mac, std.Unsafe } {
             System.loop_add(System.main_loop(), System.watch_source(o), common_modes())
         }
         if j.task is .Scan { scanned(mut m, j) }
-        if j.task is .Frames && !m.moving { check_in(mut m, j.pid, 0.25) }
+        if j.task is .Frames && !m.moving && has_sight(m, j) { check_in(mut m, j.pid, 0.25) }
+        if j.task is .Focus && j.move_count > 0 && m.border_of == j.moves.read_at(0).id { raise_border(mut m, m.border_of) }
         if m.app(j.pid) is .Some(k) { pump(mut m, k) }
         if m.phase is .Starting { try_begin(mut m) }
     } else if j.task is .Scan && j.watch is .Some(o) {
@@ -457,12 +474,12 @@ pub fn restore(mut m: Wm) needs { Mac, std.Unsafe } {
             let to = on_area(w.at, m.area, n)
             if to == w.at && w.shown { continue }
             n += 1
-            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to, place: true, size: false })
+            moves.write_at(count, Move { id: w.id, ax: System.cf_retain(w.ax), to, kind: w.kind, place: true, size: false })
             count += 1
         }
         let job = new_job(Job {
             task: .Frames, wm: m.self_, pid: a.pid, app: System.cf_retain(a.ax), watch: a.watch, seen: m.seen, back: m.back
-            moves, found: std.ffi.MutPtr.null<Found>(), count, ok: false, enhanced: a.enhanced, focused: 0
+            moves, move_count: count, found: std.ffi.MutPtr.null<Found>(), found_count: 0, ok: false, enhanced: a.enhanced, focused: 0
         })
         System.group_run(group, a.queue, job, m.work)
     }

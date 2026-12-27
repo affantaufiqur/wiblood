@@ -86,6 +86,8 @@ pub struct Wm {
     pub area: Rect
     /// The macOS Space that Wiblood arranges. It leaves the others alone.
     pub space: u64
+    /// The lock screen is on.
+    pub locked: bool
 
     /// The movement on screen started then.
     pub moving: bool
@@ -106,6 +108,8 @@ pub struct Wm {
     pub status: Option<Obj>
     pub border: Option<Obj>
     pub border_at: Rect
+    /// The window that the border was last put behind.
+    pub border_of: u32
     pub border_on: bool
 
     pub bindings: Vec<Binding>

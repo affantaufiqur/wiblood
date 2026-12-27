@@ -49,7 +49,7 @@ The first build makes a signing certificate for this Mac in `~/Library/Applicati
 
 `layout.blood`, `keys.blood` and `saved.blood` hold the rules and call no macOS functions; `blood test` tests them. `worker.blood` talks to other apps, each on its own queue. `track.blood` follows windows and the focus, `motion.blood` moves windows and draws the border, `guard.blood` handles crashes, and `main.blood` holds the callbacks.
 
-The scripts in `probe/` run Wiblood on test windows only: `live.sh`, `sizes.sh`, `tabs.sh`, `safety.sh` and `soak.sh`. Quit OmniWM and Wiblood first.
+The scripts in `probe/` run Wiblood on test windows only: `live.sh`, `sizes.sh`, `tabs.sh`, `safety.sh` and `soak.sh`. `bench.sh` measures processor time, memory and frames. Their helper programs are in Swift. Quit OmniWM and Wiblood first.
 
 Wiblood uses four private macOS functions: one matches a window to its number, and three tell which Space is on screen. It needs no change to System Integrity Protection.
 
